@@ -225,7 +225,7 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
 
     let mut archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
     let first = archive.by_index(0).unwrap();
-    assert_eq!(first.name(), "mimetype");
+    assert_eq!(first.name().unwrap(), "mimetype");
     assert_eq!(first.compression(), CompressionMethod::Stored);
     drop(first);
     assert_eq!(
@@ -234,7 +234,7 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
     );
     // And only one mimetype entry exists.
     let names: Vec<String> = (0..archive.len())
-        .map(|i| archive.by_index(i).unwrap().name().to_string())
+        .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
         .collect();
     assert_eq!(names.iter().filter(|n| n.as_str() == "mimetype").count(), 1);
 }
