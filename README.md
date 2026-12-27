@@ -18,6 +18,18 @@ left behind on disk — the whole book is repacked in memory.
 
 ## Installation
 
+The [latest release](https://github.com/L-K-M/ShrinkPub/releases/latest) has packages for macOS,
+Windows and Linux (x86_64):
+
+- Debian, Ubuntu: `sudo apt install ./ShrinkPub_<version>_amd64.deb`
+- Fedora: `sudo dnf install ./ShrinkPub-<version>-1.x86_64.rpm`
+- openSUSE: `sudo zypper install --allow-unsigned-rpm ./ShrinkPub-<version>-1.x86_64.rpm`
+- Flatpak: `flatpak install ./ShrinkPub-<version>-linux.flatpak`. It uses the GNOME runtime from
+  [Flathub](https://flathub.org/setup) and can read and write your home folder.
+- AppImage: make the file executable and run it.
+
+To build it yourself:
+
 ```bash
 # Clone the repository
 git clone https://github.com/L-K-M/ShrinkPub.git
