@@ -1,7 +1,7 @@
 # CI/CD
 
 ShrinkPub ships GitHub Actions workflows for continuous integration and for cutting
-desktop releases. CI runs on every pull request and on pushes to `master`; releases
+desktop releases. CI runs on every pull request and on pushes to `main`; releases
 are produced by pushing a version tag. Everything works with **no secrets
 configured** — code signing and notarization are optional and only kick in when
 the relevant secrets are present.
@@ -9,12 +9,12 @@ the relevant secrets are present.
 ## Workflows
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | PRs + pushes to `master` | Type-check and build the SvelteKit frontend, then run `cargo fmt`/`clippy`/`test` across the workspace. |
+| `.github/workflows/ci.yml` | PRs + pushes to `main` | Type-check and build the SvelteKit frontend, then run `cargo fmt`/`clippy`/`test` across the workspace. |
 | `.github/workflows/release.yml` | Pushing a `v*.*.*` tag | Build the Tauri desktop bundles for macOS, Linux, and Windows and attach them to a GitHub Release. |
 
 ## Continuous integration (`ci.yml`)
 
-The CI workflow has two parallel jobs:
+The CI workflow has two parallel jobs, then builds the Linux packages:
 
 - **Frontend (check & build)** — installs npm dependencies with `npm ci`, runs
   `npm run check` (`svelte-kit sync` + `svelte-check`), then builds the frontend.
@@ -31,6 +31,12 @@ The CI workflow has two parallel jobs:
   `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   and `cargo test --workspace`. `Swatinem/rust-cache` caches the cargo build between
   runs.
+- **Linux deb, rpm and AppImage** and **Linux rpm check and Flatpak** build the
+  `.deb`, the `.rpm` and the AppImage, install the `.rpm` in clean Fedora and
+  openSUSE containers (`scripts/test-rpm.sh`), take a library out of the
+  AppImage that has to come from the system
+  (`scripts/appimage-system-libraries.sh`), and repack the `.deb` as a Flatpak
+  (`scripts/build-flatpak.sh`).
 
 ShrinkPub is a Cargo workspace (`crates/shrinkpub-core`, `crates/shrinkpub-cli`,
 `src-tauri`), so the cargo steps use `--workspace` to cover every member.
@@ -85,6 +91,10 @@ The workflow:
    - macOS Intel (`x86_64-apple-darwin`) — `.dmg` / `.app`
    - Linux (`ubuntu-22.04`) — `.deb`, `.rpm`, `.AppImage`
    - Windows (`windows-latest`) — `.msi` / `.exe`
+
+   A further job takes the Linux packages from the draft, installs the `.rpm`
+   on Fedora and openSUSE, replaces the AppImage with one that leaves the
+   system's libraries out, and adds the `.flatpak`.
 
    The `bundle.targets` in `src-tauri/tauri.conf.json` is `"all"`, so each runner
    produces every installer format native to its platform.

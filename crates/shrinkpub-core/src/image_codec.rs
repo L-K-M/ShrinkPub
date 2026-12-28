@@ -78,8 +78,7 @@ fn encode_quantized_png(img: &DynamicImage, (q_min, q_max): (u8, u8)) -> Option<
     let rgba = img.to_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     let pixels: Vec<imagequant::RGBA> = rgba
-        .as_raw()
-        .chunks_exact(4)
+        .pixels()
         .map(|p| imagequant::RGBA::new(p[0], p[1], p[2], p[3]))
         .collect();
 

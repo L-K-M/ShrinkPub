@@ -258,10 +258,9 @@ fn write_shrunk<R: Read + std::io::Seek>(
     for index in 0..total {
         let (name, is_image_file) = {
             let raw = archive.by_index_raw(index)?;
-            (
-                raw.name().to_string(),
-                !raw.is_dir() && image_codec::image_kind(raw.name()).is_some(),
-            )
+            let name = raw.name()?.into_owned();
+            let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
+            (name, is_image_file)
         };
         progress(Progress {
             index,
