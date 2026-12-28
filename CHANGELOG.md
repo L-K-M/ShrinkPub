@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 - 2026-12-28
 
 - Rebuilt as a Tauri 2 app with a Rust engine and a command line tool. It
   replaces the Electron app.
