@@ -1,0 +1,22 @@
+# Temporary: measures how long Intel Mac runners take to start. The branch is deleted afterwards.
+name: Runner probe
+on:
+  push:
+    branches: [probe/intel-queue]
+permissions: {}
+jobs:
+  probe:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Show the machine and its tools
+        run: |
+          sw_vers; uname -m; sysctl -n hw.ncpu
+          xcodebuild -version; xcrun --sdk macosx --show-sdk-version; swift --version
+          ls -d /Applications/Xcode*.app
+          rustc --version || true; rustup target list --installed || true; node --version || true
