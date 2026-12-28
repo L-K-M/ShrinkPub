@@ -15,11 +15,11 @@
     getSystem7WindowStyle
   } from '@lkmc/system7-ui';
 
-  import type { QualityTier, ShrinkJob, SystemColors } from '$lib/types';
-  import { TauriService } from '$lib/tauri';
-  import { WindowManager } from '$lib/windowManager';
-  import { notifications } from '$lib/util/notifications';
-  import { formatBytes, formatSaving } from '$lib/util/format';
+  import type { QualityTier, ShrinkJob, SystemColors } from '#lib/types.ts';
+  import { TauriService } from '#lib/tauri.ts';
+  import { WindowManager } from '#lib/windowManager.ts';
+  import { notifications } from '#lib/util/notifications.ts';
+  import { formatBytes, formatSaving } from '#lib/util/format.ts';
 
   const QUALITY_OPTIONS: { value: QualityTier; label: string }[] = [
     { value: 'veryhigh', label: 'Very High' },
