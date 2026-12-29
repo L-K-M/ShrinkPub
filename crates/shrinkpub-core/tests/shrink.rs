@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
-use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
+use image::{DynamicImage, ImageEncoder, ImageFormat, RgbImage, RgbaImage};
 use shrinkpub_core::{has_epub_extension, shrink_epub, Progress, Quality, ShrinkError};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -38,6 +38,19 @@ fn jpeg_bytes(img: &RgbImage, quality: u8) -> Vec<u8> {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
         .encode_image(img)
         .unwrap();
+    out
+}
+
+/// A photo the way a phone stores it: the pixels as the sensor saw them, plus
+/// an EXIF tag that says which way is up.
+fn jpeg_with_orientation(img: &RgbImage, orientation: u8) -> Vec<u8> {
+    // A TIFF header and one directory entry: tag 0x0112, one 16-bit value.
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder.encode_image(img).unwrap();
     out
 }
 
@@ -383,6 +396,53 @@ fn low_tiers_downscale_oversized_images() {
     let out =
         image::load_from_memory(&entry_bytes(&untouched.output_path, "OEBPS/wide.jpg")).unwrap();
     assert_eq!(out.width(), 2000);
+}
+
+#[test]
+fn photos_stay_the_right_way_up() {
+    let dir = tempfile::tempdir().unwrap();
+    // Red on the left, blue on the right, and "turn me clockwise": readers
+    // show a tall picture with red on top.
+    let mut sideways = photo_like(2000, 1000);
+    for (x, _, pixel) in sideways.enumerate_pixels_mut() {
+        let noise = pixel[2] / 4;
+        *pixel = if x < 1000 {
+            image::Rgb([255 - noise, 0, 0])
+        } else {
+            image::Rgb([0, 0, 255 - noise])
+        };
+    }
+    let input = dir.path().join("Holiday.epub");
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/photo.jpg",
+                data: jpeg_with_orientation(&sideways, 6),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    // Low allows 1600 pixels across. The picture is 1000 across once turned.
+    let report = shrink_epub(&input, Quality::Low, |_| {}).unwrap();
+
+    assert_eq!(report.images_recompressed, 1);
+    let out = image::load_from_memory(&entry_bytes(&report.output_path, "OEBPS/photo.jpg"))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(out.dimensions(), (1000, 2000));
+    let (top, bottom) = (out.get_pixel(500, 200), out.get_pixel(500, 1800));
+    assert!(top[0] > 150 && top[2] < 100, "red belongs on top: {top:?}");
+    assert!(
+        bottom[2] > 150 && bottom[0] < 100,
+        "blue belongs at the bottom: {bottom:?}"
+    );
 }
 
 #[test]
