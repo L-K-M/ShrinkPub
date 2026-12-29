@@ -268,6 +268,56 @@ fn images_that_would_grow_are_kept_byte_identical() {
 }
 
 #[test]
+fn a_deflated_image_is_only_replaced_by_a_smaller_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    // A picture with a long blank comment. Unpacked it is larger than its
+    // re-encoded self, but the archive had already squeezed the comment out.
+    let photo = jpeg_bytes(&photo_like(300, 200), 60);
+    let mut padded = photo[..2].to_vec();
+    padded.extend([0xFF, 0xFE]);
+    padded.extend(u16::MAX.to_be_bytes());
+    padded.resize(padded.len() + usize::from(u16::MAX) - 2, b' ');
+    padded.extend(&photo[2..]);
+
+    let shrink = |name: &str, method| {
+        let input = dir.path().join(name);
+        write_fixture(
+            &input,
+            &[
+                FixtureEntry {
+                    name: "mimetype",
+                    data: b"application/epub+zip".to_vec(),
+                    method: CompressionMethod::Stored,
+                },
+                FixtureEntry {
+                    name: "OEBPS/photo.jpg",
+                    data: padded.clone(),
+                    method,
+                },
+            ],
+        );
+        shrink_epub(&input, Quality::VeryHigh, |_| {}).unwrap()
+    };
+
+    let stored = shrink("Stored.epub", CompressionMethod::Stored);
+    assert_eq!(stored.images_recompressed, 1);
+    assert!(stored.output_bytes < stored.input_bytes);
+
+    let deflated = shrink("Deflated.epub", CompressionMethod::Deflated);
+    assert!(
+        deflated.output_bytes <= deflated.input_bytes,
+        "the book grew from {} to {} bytes",
+        deflated.input_bytes,
+        deflated.output_bytes
+    );
+    assert_eq!(deflated.images_kept, 1);
+    assert_eq!(
+        entry_bytes(&deflated.output_path, "OEBPS/photo.jpg"),
+        padded
+    );
+}
+
+#[test]
 fn unquantizable_pngs_are_kept_at_high_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let noise = noise_png_bytes(300, 300);
