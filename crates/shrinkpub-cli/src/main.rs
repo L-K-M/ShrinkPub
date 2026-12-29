@@ -90,7 +90,8 @@ fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    // From here on one decimal rounds up to "1024.0", which is 1.0 of the next unit.
+    while value >= 1023.95 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
@@ -127,6 +128,10 @@ mod tests {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(999), "999 B");
         assert_eq!(format_bytes(4 * 1024 * 1024 + 200 * 1024), "4.2 MiB");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1023 * 1024 + 900), "1023.9 KiB");
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1.0 MiB");
     }
 
     #[test]
