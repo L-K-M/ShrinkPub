@@ -256,11 +256,11 @@ fn write_shrunk<R: Read + std::io::Seek>(
 
     let total = archive.len();
     for index in 0..total {
-        let (name, is_image_file) = {
+        let (name, is_image_file, bytes_in_archive) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
             let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
-            (name, is_image_file)
+            (name, is_image_file, raw.compressed_size())
         };
         progress(Progress {
             index,
@@ -280,8 +280,10 @@ fn write_shrunk<R: Read + std::io::Seek>(
         match read_entry(archive, index) {
             Some(original) => {
                 let kind = image_codec::image_kind(&name).expect("checked above");
+                // Smaller than the entry it replaces, not than the unpacked
+                // picture: a deflated entry can be the smallest of the three.
                 let smaller = image_codec::recompress(kind, &original, quality)
-                    .filter(|re| re.len() < original.len());
+                    .filter(|re| (re.len() as u64) < bytes_in_archive);
                 match smaller {
                     Some(recompressed) => {
                         // Already-compressed payload: deflating again wastes
