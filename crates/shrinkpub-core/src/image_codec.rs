@@ -6,7 +6,7 @@
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 
 use crate::Quality;
@@ -48,9 +48,16 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
     let mut limits = Limits::default();
     limits.max_image_width = Some(30_000);
     limits.max_image_height = Some(30_000);
-    reader.limits(limits);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    limits.reserve(decoder.total_bytes()).ok()?;
 
-    let mut img = reader.decode().ok()?;
+    // The new file carries no metadata, so a picture that asks to be turned
+    // has to be turned here. Phones store most photos that way.
+    let orientation = decoder.orientation().ok()?;
+    let mut img = DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+
     if let Some(max_width) = quality.max_width() {
         if img.width() > max_width {
             img = img.resize(max_width, u32::MAX, FilterType::Lanczos3);
