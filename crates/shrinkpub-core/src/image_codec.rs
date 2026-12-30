@@ -71,18 +71,87 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
     }
 }
 
-/// Whether the encoded stream is structurally complete enough to re-encode:
-/// JPEG has its SOI and EOI markers around the whole stream, PNG walks every
-/// chunk to a zero-length IEND with no bytes after it. Anything unusual is
-/// treated as incomplete and copied through untouched.
+/// Whether the encoded stream is structurally complete enough to re-encode.
+/// JPEG must reach an EOI marker after at least one scan; PNG must walk every
+/// chunk to a zero-length IEND. Bytes after the end marker are ignored, since
+/// cameras and scanners commonly append padding or a second block. Anything
+/// broken or unusual is treated as incomplete and copied through untouched.
 fn is_complete(kind: ImageKind, data: &[u8]) -> bool {
     match kind {
-        ImageKind::Jpeg => {
-            const SOI: [u8; 2] = [0xFF, 0xD8];
-            const EOI: [u8; 2] = [0xFF, 0xD9];
-            data.len() >= 4 && data.starts_with(&SOI) && data.ends_with(&EOI)
-        }
+        ImageKind::Jpeg => jpeg_is_complete(data),
         ImageKind::Png => png_is_complete(data),
+    }
+}
+
+fn jpeg_is_complete(data: &[u8]) -> bool {
+    const SOI: [u8; 2] = [0xFF, 0xD8];
+    if !data.starts_with(&SOI) {
+        return false;
+    }
+
+    let mut offset = SOI.len();
+    let mut saw_scan = false;
+    loop {
+        // Entropy-coded data is followed by a real marker; outside it every
+        // element begins with 0xFF and may be preceded by fill bytes.
+        if data.get(offset) != Some(&0xFF) {
+            return false;
+        }
+        while data.get(offset) == Some(&0xFF) {
+            offset += 1;
+        }
+        let Some(&marker) = data.get(offset) else {
+            return false;
+        };
+        offset += 1;
+
+        match marker {
+            0xD9 => return saw_scan, // EOI
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+
+        let Some(length_bytes) = data.get(offset..offset + 2) else {
+            return false;
+        };
+        let length = u16::from_be_bytes(length_bytes.try_into().expect("2 bytes")) as usize;
+        if length < 2 {
+            return false;
+        }
+        let Some(segment_end) = offset.checked_add(length) else {
+            return false;
+        };
+        if segment_end > data.len() {
+            return false;
+        }
+
+        if marker == 0xDA {
+            saw_scan = true;
+            // Skip entropy-coded bytes: FF00 is a stuffed data byte and
+            // FFD0..FFD7 are restart markers; any other marker ends the scan.
+            let mut cursor = segment_end;
+            loop {
+                let Some(relative) = data[cursor..].iter().position(|&byte| byte == 0xFF) else {
+                    return false;
+                };
+                cursor += relative;
+                let mut next = cursor + 1;
+                while data.get(next) == Some(&0xFF) {
+                    next += 1;
+                }
+                let Some(&code) = data.get(next) else {
+                    return false;
+                };
+                if code == 0x00 || (0xD0..=0xD7).contains(&code) {
+                    cursor = next + 1;
+                    continue;
+                }
+                offset = cursor;
+                break;
+            }
+        } else {
+            offset = segment_end;
+        }
     }
 }
 
@@ -116,7 +185,7 @@ fn png_is_complete(data: &[u8]) -> bool {
         } else if chunk_type == b"IDAT" {
             saw_idat = true;
         } else if chunk_type == b"IEND" {
-            return length == 0 && saw_ihdr && saw_idat && end == data.len();
+            return length == 0 && saw_ihdr && saw_idat;
         }
         offset = end;
     }
@@ -205,5 +274,62 @@ mod tests {
     fn garbage_is_left_alone() {
         assert!(recompress(ImageKind::Jpeg, b"not an image", Quality::Medium).is_none());
         assert!(recompress(ImageKind::Png, &[], Quality::Medium).is_none());
+    }
+
+    fn sample_jpeg() -> Vec<u8> {
+        let rgb = image::RgbImage::from_fn(96, 64, |x, y| {
+            image::Rgb([(x * 3) as u8, (y * 4) as u8, ((x + y) * 2) as u8])
+        });
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 95)
+            .encode_image(&rgb)
+            .unwrap();
+        out
+    }
+
+    fn sample_png() -> Vec<u8> {
+        let img = DynamicImage::new_rgb8(96, 64);
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn trailing_bytes_after_the_end_marker_are_allowed() {
+        let mut jpeg = sample_jpeg();
+        jpeg.extend_from_slice(b"\r\n\0camera padding or a second block");
+        assert!(is_complete(ImageKind::Jpeg, &jpeg));
+        assert!(recompress(ImageKind::Jpeg, &jpeg, Quality::Medium).is_some());
+
+        let mut png = sample_png();
+        png.extend_from_slice(b"trailing bytes after IEND");
+        assert!(is_complete(ImageKind::Png, &png));
+        assert!(recompress(ImageKind::Png, &png, Quality::Medium).is_some());
+    }
+
+    #[test]
+    fn exif_thumbnail_end_marker_does_not_make_a_cut_jpeg_complete() {
+        let jpeg = sample_jpeg();
+        let thumbnail = b"Exif\0\0\xFF\xD8\xFF\xE0\x00\x02\xFF\xD9";
+        let mut with_app1 = Vec::new();
+        with_app1.extend_from_slice(&jpeg[..2]);
+        with_app1.extend_from_slice(&[0xFF, 0xE1]);
+        with_app1.extend_from_slice(&((thumbnail.len() + 2) as u16).to_be_bytes());
+        with_app1.extend_from_slice(thumbnail);
+        with_app1.extend_from_slice(&jpeg[2..]);
+        assert!(is_complete(ImageKind::Jpeg, &with_app1));
+
+        // Remove the real end of the picture; the thumbnail EOI before the
+        // scan must not count as the end of the main image.
+        let cut = &with_app1[..with_app1.len() - 10];
+        assert!(!is_complete(ImageKind::Jpeg, cut));
+    }
+
+    #[test]
+    fn cut_png_remains_incomplete() {
+        let png = sample_png();
+        assert!(!is_complete(ImageKind::Png, &png[..png.len() - 8]));
+        assert!(is_complete(ImageKind::Png, &png));
     }
 }
