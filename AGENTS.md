@@ -92,6 +92,8 @@ Frontend structure: all UI in `src/routes/+page.svelte` (Svelte 5 runes);
 `src/lib/tauri.ts` (`TauriService`, one typed static method per command);
 `src/lib/types.ts` (TS mirrors of `models.rs`, snake_case fields);
 `src/lib/windowManager.ts` (custom title-bar window controls);
+`src/lib/keyboard.ts` (Tab stops for native buttons on WebKit and names for the
+title-bar controls);
 `src/lib/updateChecker.ts` + `components/UpdateNotice.svelte` (update notice);
 `src/lib/util/` (notifications re-export, byte/percent formatting).
 localStorage keys are namespaced `shrinkpub.*` (currently `shrinkpub.quality` —
