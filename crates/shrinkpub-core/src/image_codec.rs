@@ -6,7 +6,7 @@
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 
 use crate::Quality;
@@ -48,9 +48,15 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
     let mut limits = Limits::default();
     limits.max_image_width = Some(30_000);
     limits.max_image_height = Some(30_000);
-    reader.limits(limits);
+    reader.limits(limits.clone());
 
-    let mut img = reader.decode().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    // Keep the colour profile so colour-managed readers show the same colours
+    // after re-encoding; the profile is metadata, not pixels.
+    let icc_profile = decoder.icc_profile().ok().flatten();
+    let mut img = DynamicImage::from_decoder(decoder).ok()?;
     if let Some(max_width) = quality.max_width() {
         if img.width() > max_width {
             img = img.resize(max_width, u32::MAX, FilterType::Lanczos3);
@@ -58,23 +64,40 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
     }
 
     match kind {
-        ImageKind::Jpeg => encode_jpeg(&img, quality.jpeg_quality()),
-        ImageKind::Png => encode_quantized_png(&img, quality.png_quality()),
+        ImageKind::Jpeg => encode_jpeg(&img, quality.jpeg_quality(), icc_profile.as_deref()),
+        ImageKind::Png => encode_quantized_png(&img, quality.png_quality(), icc_profile.as_deref()),
     }
 }
 
-fn encode_jpeg(img: &DynamicImage, jpeg_quality: u8) -> Option<Vec<u8>> {
-    // JPEG has no alpha; to_rgb8 drops it (EPUB JPEGs never carry meaningful
-    // alpha anyway). Re-encoding also strips metadata, which is intended.
-    let rgb = img.to_rgb8();
+fn encode_jpeg(
+    img: &DynamicImage,
+    jpeg_quality: u8,
+    icc_profile: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, jpeg_quality)
-        .encode_image(&rgb)
-        .ok()?;
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, jpeg_quality);
+    if let Some(profile) = icc_profile {
+        encoder.set_icc_profile(profile.to_vec()).ok()?;
+    }
+    // JPEG has no alpha. Keep one-channel greyscale images one channel instead
+    // of expanding them to RGB; to_rgb8 drops alpha for the rest (EPUB JPEGs
+    // never carry meaningful alpha anyway). Re-encoding also strips metadata,
+    // which is intended.
+    match img {
+        DynamicImage::ImageLuma8(luma) => encoder.encode_image(luma).ok()?,
+        _ => {
+            let rgb = img.to_rgb8();
+            encoder.encode_image(&rgb).ok()?;
+        }
+    }
     Some(out)
 }
 
-fn encode_quantized_png(img: &DynamicImage, (q_min, q_max): (u8, u8)) -> Option<Vec<u8>> {
+fn encode_quantized_png(
+    img: &DynamicImage,
+    (q_min, q_max): (u8, u8),
+    icc_profile: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     let rgba = img.to_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     let pixels: Vec<imagequant::RGBA> = rgba
@@ -95,7 +118,53 @@ fn encode_quantized_png(img: &DynamicImage, (q_min, q_max): (u8, u8)) -> Option<
 
     let mut encoder = lodepng::Encoder::new();
     encoder.set_palette(&palette).ok()?;
+    if let Some(profile) = icc_profile {
+        encoder
+            .info_png_mut()
+            .create_chunk(
+                lodepng::ChunkPosition::IHDR,
+                b"iCCP",
+                &icc_png_payload(profile),
+            )
+            .ok()?;
+    }
     encoder.encode(&indexed, width, height).ok()
+}
+
+/// Build the payload of a PNG `iCCP` chunk: profile name, NUL, compression
+/// method 0, then the profile as a zlib stream. The zlib stream uses stored
+/// blocks: profiles are a few hundred bytes, and this avoids pulling in a
+/// compressor for one metadata chunk while staying fully valid zlib.
+fn icc_png_payload(profile: &[u8]) -> Vec<u8> {
+    let chunks = profile.len().div_ceil(u16::MAX as usize).max(1);
+    let mut out = Vec::with_capacity(profile.len() + chunks * 5 + 16);
+    out.extend_from_slice(b"ICC\0\0");
+    // zlib header: deflate, 32K window, fastest level, check bits valid.
+    out.extend_from_slice(&[0x78, 0x01]);
+    if profile.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    } else {
+        for (index, chunk) in profile.chunks(u16::MAX as usize).enumerate() {
+            let final_block = (index + 1) * (u16::MAX as usize) >= profile.len();
+            out.push(u8::from(final_block));
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&adler32(profile).to_be_bytes());
+    out
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
 }
 
 type Quantized = (Vec<imagequant::RGBA>, Vec<u8>);
@@ -146,5 +215,69 @@ mod tests {
     fn garbage_is_left_alone() {
         assert!(recompress(ImageKind::Jpeg, b"not an image", Quality::Medium).is_none());
         assert!(recompress(ImageKind::Png, &[], Quality::Medium).is_none());
+    }
+
+    fn sample_icc_profile() -> Vec<u8> {
+        let mut profile = vec![0u8; 132];
+        profile[0..4].copy_from_slice(&(132u32).to_be_bytes());
+        profile[36..40].copy_from_slice(b"acsp");
+        profile[128..132].copy_from_slice(b"test");
+        profile
+    }
+
+    #[test]
+    fn grey_jpeg_stays_one_channel() {
+        let luma =
+            image::GrayImage::from_fn(64, 64, |x, y| image::Luma([((x * 3 + y * 5) % 256) as u8]));
+        let mut input = Vec::new();
+        JpegEncoder::new_with_quality(&mut input, 95)
+            .encode_image(&luma)
+            .unwrap();
+
+        let out = recompress(ImageKind::Jpeg, &input, Quality::Medium).unwrap();
+        let reader = ImageReader::new(Cursor::new(&out))
+            .with_guessed_format()
+            .unwrap();
+        assert_eq!(
+            reader.into_decoder().unwrap().color_type(),
+            image::ColorType::L8
+        );
+    }
+
+    #[test]
+    fn jpeg_keeps_its_icc_profile() {
+        let profile = sample_icc_profile();
+        let rgb = image::RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([(x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8])
+        });
+        let mut input = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut input, 95);
+        encoder.set_icc_profile(profile.clone()).unwrap();
+        encoder.encode_image(&rgb).unwrap();
+
+        let out = recompress(ImageKind::Jpeg, &input, Quality::Medium).unwrap();
+        let reader = ImageReader::new(Cursor::new(&out))
+            .with_guessed_format()
+            .unwrap();
+        let mut decoder = reader.into_decoder().unwrap();
+        assert_eq!(decoder.icc_profile().unwrap(), Some(profile));
+    }
+
+    #[test]
+    fn png_keeps_its_icc_profile() {
+        let profile = sample_icc_profile();
+        let image = DynamicImage::new_rgb8(64, 64);
+        let mut input = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut input);
+        encoder.set_icc_profile(profile.clone()).unwrap();
+        encoder
+            .write_image(image.as_bytes(), 64, 64, image::ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let out = recompress(ImageKind::Png, &input, Quality::Medium).unwrap();
+        let mut decoder = lodepng::Decoder::new();
+        decoder.remember_unknown_chunks(true);
+        decoder.decode(&out).unwrap();
+        assert_eq!(decoder.get_icc().unwrap(), profile);
     }
 }
