@@ -94,8 +94,10 @@ Frontend structure: all UI in `src/routes/+page.svelte` (Svelte 5 runes);
 `src/lib/windowManager.ts` (custom title-bar window controls);
 `src/lib/updateChecker.ts` + `components/UpdateNotice.svelte` (update notice);
 `src/lib/util/` (notifications re-export, byte/percent formatting).
-localStorage keys are namespaced `shrinkpub.*` (currently `shrinkpub.quality` —
-the default tier applied to newly added books).
+localStorage keys: `shrinkpub.quality` is the default tier applied to newly
+added books; `shrinkpub.checkForUpdates` holds `off` once the user turned the
+update check off; `updateChecker.lastCheck` and `updateChecker.skippedVersion`
+belong to the update checker below.
 
 ## system7-ui Integration
 
@@ -108,10 +110,13 @@ the page wraps everything in `.window-frame.s7-root` themed via
 
 ## Updates
 
-No Tauri updater plugin. `src-tauri/src/updates.rs` (OWNER/REPO consts) checks
-GitHub's latest release once a day (frontend-throttled), shows a dismissible
-notice, and only ever opens the release page in the browser. The three files
-involved are designed to be copied between sibling apps unchanged.
+No Tauri updater plugin. `src-tauri/src/updates.rs` (OWNER/REPO consts) asks
+GitHub for the latest release when the window opens, at most once a day
+(frontend-throttled) and only while "Check for updates at startup" is on in
+Settings (the default). It shows a dismissible notice and only ever opens the
+release page in the browser. One check gives up after 15 seconds, and a release
+counts as newer than a pre-release of the same version. The three files involved
+are designed to be copied between sibling apps unchanged.
 
 ## Testing and Validation
 

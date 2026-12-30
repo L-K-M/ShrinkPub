@@ -64,3 +64,9 @@ is smaller, byte for byte. Everything else in the book is copied through
 untouched, and the output container is OCF-compliant (`mimetype` first, stored)
 even when the source wasn't. See [MODERNIZATION.md](./MODERNIZATION.md) for the
 full design (and the audit of the Electron app this replaced).
+
+## Update check
+
+When the window opens, ShrinkPub asks GitHub whether a newer release exists, at
+most once a day. If there is one, ShrinkPub shows a notice with a link to the
+release. It never downloads or installs anything. Turn the check off in Settings.
