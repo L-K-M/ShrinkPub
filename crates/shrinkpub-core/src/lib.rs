@@ -123,9 +123,14 @@ pub fn shrink_epub(
 
     let metadata = fs::metadata(input).map_err(read_err)?;
     if metadata.is_dir() {
+        let reason = if has_epub_extension(input) {
+            "this is a folder with an .epub name, such as Apple Books' unpacked books; export the book as an .epub file first"
+        } else {
+            "it is a folder"
+        };
         return Err(ShrinkError::NotAnEpub {
             path: input.to_path_buf(),
-            reason: "it is a folder, not an EPUB".into(),
+            reason: reason.into(),
         });
     }
     let input_bytes = metadata.len();

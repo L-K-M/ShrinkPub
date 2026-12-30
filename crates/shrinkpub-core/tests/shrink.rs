@@ -590,7 +590,17 @@ fn broken_inputs_get_plain_language_reasons() {
         other => panic!("expected NotAnEpub for garbage, got {other:?}"),
     }
     match shrink_epub(dir.path(), Quality::Medium, |_| {}) {
-        Err(ShrinkError::NotAnEpub { reason, .. }) => assert!(reason.contains("folder")),
+        Err(ShrinkError::NotAnEpub { reason, .. }) => assert_eq!(reason, "it is a folder"),
         other => panic!("expected NotAnEpub for folder, got {other:?}"),
+    }
+
+    let unpacked = dir.path().join("Unpacked Book.epub");
+    fs::create_dir(&unpacked).unwrap();
+    match shrink_epub(&unpacked, Quality::Medium, |_| {}) {
+        Err(ShrinkError::NotAnEpub { reason, .. }) => {
+            assert!(reason.contains("Apple Books"), "{reason}");
+            assert!(reason.contains("export"), "{reason}");
+        }
+        other => panic!("expected NotAnEpub for unpacked book folder, got {other:?}"),
     }
 }
