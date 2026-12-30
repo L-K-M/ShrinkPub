@@ -7,6 +7,7 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use std::collections::HashMap;
 use std::io::Cursor;
 
 use crate::Quality;
@@ -77,25 +78,106 @@ fn encode_jpeg(img: &DynamicImage, jpeg_quality: u8) -> Option<Vec<u8>> {
 fn encode_quantized_png(img: &DynamicImage, (q_min, q_max): (u8, u8)) -> Option<Vec<u8>> {
     let rgba = img.to_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
-    let pixels: Vec<imagequant::RGBA> = rgba
-        .pixels()
-        .map(|p| imagequant::RGBA::new(p[0], p[1], p[2], p[3]))
-        .collect();
 
-    // A target below 100 makes imagequant *degrade toward the target*, and it
-    // tightens the q_min floor 3× for images that already fit a 256-color
-    // palette — so charts/line art (the common EPUB PNG) can fail the floor
-    // even though they'd convert to an indexed palette losslessly. Retrying
-    // at target 100 turns those into the optimal palette conversion (also the
-    // smaller file: fewer colors mean more dithering noise, not fewer bytes),
-    // while photos that truly can't meet the floor still fail both attempts
-    // and are kept as-is by the caller.
-    let (palette, indexed) = quantize(&pixels, width, height, q_min, q_max)
-        .or_else(|| quantize(&pixels, width, height, q_min, 100))?;
+    // Screenshots, diagrams and line art usually fit a 256-color palette
+    // exactly. Build that palette without touching the lossy quantizer: pixels
+    // stay identical, no dithering noise is added, and large flat images skip
+    // imagequant's much heavier allocations.
+    let eight_bit = matches!(
+        img,
+        DynamicImage::ImageLuma8(_)
+            | DynamicImage::ImageLumaA8(_)
+            | DynamicImage::ImageRgb8(_)
+            | DynamicImage::ImageRgba8(_)
+    );
+    let exact = if eight_bit {
+        exact_palette(&rgba)
+    } else {
+        None
+    };
+    let (palette, indexed) = match exact {
+        Some(exact) => exact,
+        None => {
+            let pixels: Vec<imagequant::RGBA> = rgba
+                .pixels()
+                .map(|p| imagequant::RGBA::new(p[0], p[1], p[2], p[3]))
+                .collect();
 
-    let mut encoder = lodepng::Encoder::new();
-    encoder.set_palette(&palette).ok()?;
-    encoder.encode(&indexed, width, height).ok()
+            // A target below 100 makes imagequant *degrade toward the target*,
+            // and it tightens the q_min floor 3× for images that already fit a
+            // 256-color palette — so charts/line art (the common EPUB PNG) can
+            // fail the floor even though they'd convert to an indexed palette
+            // losslessly. Retrying at target 100 turns those into the optimal
+            // palette conversion (also the smaller file: fewer colors mean
+            // more dithering noise, not fewer bytes), while photos that truly
+            // can't meet the floor still fail both attempts and are kept as-is
+            // by the caller.
+            quantize(&pixels, width, height, q_min, q_max)
+                .or_else(|| quantize(&pixels, width, height, q_min, 100))?
+        }
+    };
+
+    encode_palette(&palette, &indexed, width, height)
+}
+
+fn encode_palette(
+    palette: &[imagequant::RGBA],
+    indexed: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    let encode_one = |filtered: bool| -> Option<Vec<u8>> {
+        let mut encoder = lodepng::Encoder::new();
+        encoder.set_palette(palette).ok()?;
+        if filtered {
+            // The library's default skips PNG row filters for every palette
+            // image. An 8-bit index row can still compress better with filters
+            // on large flat artwork, though some screenshots prefer no filter.
+            encoder.set_filter_strategy(lodepng::FilterStrategy::MINSUM, false);
+        }
+        encoder.encode(indexed, width, height).ok()
+    };
+
+    let plain = encode_one(false)?;
+    // Only 8-bit palettes (more than 16 colors) have byte-aligned indices where
+    // row filters can win, and only large images repay the second encode; small
+    // screenshots and low-bitdepth indices stay on the default zero filter.
+    if palette.len() > 16 && width * height >= 1_000_000 {
+        if let Some(filtered) = encode_one(true) {
+            if filtered.len() < plain.len() {
+                return Some(filtered);
+            }
+        }
+    }
+    Some(plain)
+}
+
+/// Index an RGBA image into its exact palette when it has at most 256 distinct
+/// colors. Returns `None` as soon as a 257th color appears so photographic
+/// images fall through to the quantizer.
+fn exact_palette(rgba: &image::RgbaImage) -> Option<Quantized> {
+    let mut lookup: HashMap<[u8; 4], u8> = HashMap::with_capacity(256);
+    let mut palette: Vec<imagequant::RGBA> = Vec::with_capacity(256);
+    let mut indexed = Vec::with_capacity(rgba.as_raw().len() / 4);
+
+    for pixel in rgba.as_raw().as_chunks::<4>().0 {
+        let key = *pixel;
+        let index = match lookup.get(&key) {
+            Some(&index) => index,
+            None => {
+                if palette.len() == 256 {
+                    return None;
+                }
+                let index = palette.len() as u8;
+                lookup.insert(key, index);
+                palette.push(imagequant::RGBA::new(key[0], key[1], key[2], key[3]));
+                index
+            }
+        };
+        indexed.push(index);
+    }
+
+    Some((palette, indexed))
 }
 
 type Quantized = (Vec<imagequant::RGBA>, Vec<u8>);
@@ -146,5 +228,35 @@ mod tests {
     fn garbage_is_left_alone() {
         assert!(recompress(ImageKind::Jpeg, b"not an image", Quality::Medium).is_none());
         assert!(recompress(ImageKind::Png, &[], Quality::Medium).is_none());
+    }
+
+    #[test]
+    fn flat_screenshots_stay_pixel_exact() {
+        let img = image::RgbImage::from_fn(250, 100, |x, y| {
+            let cell = (x / 10) + (y / 10) * 25;
+            image::Rgb([cell as u8, (255 - cell) as u8, ((cell * 37) % 256) as u8])
+        });
+        let mut input = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut input), ImageFormat::Png)
+            .unwrap();
+
+        let out = recompress(ImageKind::Png, &input, Quality::Medium).unwrap();
+        let before = lodepng::decode32(&input).unwrap();
+        let after = lodepng::decode32(&out).unwrap();
+        assert_eq!(after.width, before.width);
+        assert_eq!(after.height, before.height);
+        if after.buffer != before.buffer {
+            let at = after
+                .buffer
+                .iter()
+                .zip(&before.buffer)
+                .position(|(a, b)| a != b)
+                .unwrap();
+            panic!(
+                "pixel byte {at} changed: {} -> {}",
+                before.buffer[at], after.buffer[at]
+            );
+        }
     }
 }
