@@ -6,7 +6,10 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
-use shrinkpub_core::{has_epub_extension, shrink_epub, Progress, Quality, ShrinkError};
+use shrinkpub_core::{
+    has_epub_extension, shrink_epub, shrink_epub_with_options, Progress, Quality, ShrinkError,
+    ShrinkOptions,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -451,4 +454,83 @@ fn epub_extension_helper() {
     assert!(has_epub_extension(Path::new("BOOK.EPUB")));
     assert!(!has_epub_extension(Path::new("archive.zip")));
     assert!(!has_epub_extension(Path::new("epub")));
+}
+
+#[test]
+fn output_dir_puts_results_in_the_target_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let target = dir.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let input = standard_fixture(&source, "Book.epub");
+    let before = dir_entries(&source);
+
+    let report = shrink_epub_with_options(
+        &input,
+        Quality::Atrocious,
+        &ShrinkOptions {
+            output_dir: Some(target.clone()),
+            dry_run: false,
+        },
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.output_path, target.join("Book (shrunk).epub"));
+    assert!(report.output_path.exists());
+    assert_eq!(
+        dir_entries(&source),
+        before,
+        "nothing written next to input"
+    );
+    assert_eq!(dir_entries(&target), vec!["Book (shrunk).epub".to_string()]);
+}
+
+#[test]
+fn dry_run_reports_size_and_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let before = dir_entries(dir.path());
+
+    let report = shrink_epub_with_options(
+        &input,
+        Quality::Medium,
+        &ShrinkOptions {
+            output_dir: None,
+            dry_run: true,
+        },
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.output_path, dir.path().join("Book (shrunk).epub"));
+    assert!(!report.output_path.exists());
+    assert_eq!(dir_entries(dir.path()), before, "dry run creates no files");
+    assert!(report.images_recompressed > 0);
+    assert!(report.output_bytes < report.input_bytes);
+    assert_eq!(report.entries_total, 5);
+}
+
+#[test]
+fn dry_run_reports_the_next_collision_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    fs::write(dir.path().join("Book (shrunk).epub"), b"existing").unwrap();
+    fs::write(dir.path().join("Book (shrunk 2).epub.part"), b"busy").unwrap();
+    let before = dir_entries(dir.path());
+
+    let report = shrink_epub_with_options(
+        &input,
+        Quality::Medium,
+        &ShrinkOptions {
+            output_dir: None,
+            dry_run: true,
+        },
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.output_path, dir.path().join("Book (shrunk 3).epub"));
+    assert_eq!(dir_entries(dir.path()), before);
 }

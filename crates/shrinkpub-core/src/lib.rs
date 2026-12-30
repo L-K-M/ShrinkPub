@@ -25,7 +25,7 @@ mod quality;
 pub use quality::Quality;
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use zip::result::ZipError;
@@ -57,6 +57,16 @@ pub struct ShrinkReport {
     /// Images kept as-is (re-encoding failed or was not smaller).
     pub images_kept: usize,
     pub entries_total: usize,
+}
+
+/// Optional behavior for [`shrink_epub_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct ShrinkOptions {
+    /// Put outputs in this folder instead of next to each input. The folder
+    /// must already exist (or be created by the caller).
+    pub output_dir: Option<PathBuf>,
+    /// Measure the output and report it without creating any file.
+    pub dry_run: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +106,17 @@ pub fn has_epub_extension(path: &Path) -> bool {
 pub fn shrink_epub(
     input: &Path,
     quality: Quality,
+    progress: impl FnMut(Progress<'_>),
+) -> Result<ShrinkReport, ShrinkError> {
+    shrink_epub_with_options(input, quality, &ShrinkOptions::default(), progress)
+}
+
+/// Like [`shrink_epub`], with optional destination folder or dry-run mode.
+/// `progress` fires once per container entry.
+pub fn shrink_epub_with_options(
+    input: &Path,
+    quality: Quality,
+    options: &ShrinkOptions,
     mut progress: impl FnMut(Progress<'_>),
 ) -> Result<ShrinkReport, ShrinkError> {
     let read_err = |source| ShrinkError::Read {
@@ -115,16 +136,41 @@ pub fn shrink_epub(
         })?;
     validate_epub(&mut archive, input)?;
 
-    let output = create_output(input)?;
-    let result =
-        write_shrunk(&mut archive, output.part_file, quality, &mut progress).map_err(|source| {
-            // Never leave a half-written book behind.
-            let _ = fs::remove_file(&output.part_path);
-            ShrinkError::Write {
-                path: output.part_path.clone(),
-                source,
-            }
-        })?;
+    if options.dry_run {
+        let planned = planned_output(input, options.output_dir.as_deref())?;
+        let (result, sink) =
+            write_shrunk(&mut archive, CountingSink::new(), quality, &mut progress).map_err(
+                |source| ShrinkError::Write {
+                    path: planned.clone(),
+                    source,
+                },
+            )?;
+        return Ok(ShrinkReport {
+            output_path: planned,
+            input_bytes,
+            output_bytes: sink.len(),
+            images_recompressed: result.images_recompressed,
+            images_kept: result.images_kept,
+            entries_total: archive.len(),
+        });
+    }
+
+    let output = create_output(input, options.output_dir.as_deref())?;
+    let (result, writer) = write_shrunk(
+        &mut archive,
+        BufWriter::new(output.part_file),
+        quality,
+        &mut progress,
+    )
+    .map_err(|source| {
+        // Never leave a half-written book behind.
+        let _ = fs::remove_file(&output.part_path);
+        ShrinkError::Write {
+            path: output.part_path.clone(),
+            source,
+        }
+    })?;
+    drop(writer);
 
     // Everything streamed into the `.part` sibling; the final name comes into
     // existence only now, complete.
@@ -185,25 +231,15 @@ struct OutputSlot {
 /// shrinks; the final name is only ever created by the end-of-shrink rename.
 /// An existing `.part` (a concurrent run, or junk from a killed process) is
 /// never touched — the next numbered name is used instead.
-fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
-    let dir = input.parent().unwrap_or_else(|| Path::new("."));
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("book");
+fn create_output(input: &Path, output_dir: Option<&Path>) -> Result<OutputSlot, ShrinkError> {
+    let dir = output_dir.unwrap_or_else(|| input.parent().unwrap_or_else(|| Path::new(".")));
+    let stem = output_stem(input);
 
     for attempt in 1..10_000u32 {
-        let final_name = if attempt == 1 {
-            format!("{stem} (shrunk).epub")
-        } else {
-            format!("{stem} (shrunk {attempt}).epub")
-        };
-        let final_path = dir.join(&final_name);
+        let (_, final_path, part_path) = output_candidate(dir, stem, attempt);
         if final_path.exists() {
             continue;
         }
-        let part_path = dir.join(format!("{final_name}.part"));
         match File::create_new(&part_path) {
             Ok(part_file) => {
                 return Ok(OutputSlot {
@@ -222,7 +258,7 @@ fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
         }
     }
     Err(ShrinkError::CreateOutput {
-        path: dir.join(format!("{stem} (shrunk).epub")),
+        path: output_candidate(dir, stem, 1).1,
         source: std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "10000 shrunk copies already exist",
@@ -230,18 +266,56 @@ fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
     })
 }
 
+/// The collision-free path a normal shrink would use without reserving it.
+fn planned_output(input: &Path, output_dir: Option<&Path>) -> Result<PathBuf, ShrinkError> {
+    let dir = output_dir.unwrap_or_else(|| input.parent().unwrap_or_else(|| Path::new(".")));
+    let stem = output_stem(input);
+    for attempt in 1..10_000u32 {
+        let (_, final_path, part_path) = output_candidate(dir, stem, attempt);
+        if !final_path.exists() && !part_path.exists() {
+            return Ok(final_path);
+        }
+    }
+    Err(ShrinkError::CreateOutput {
+        path: output_candidate(dir, stem, 1).1,
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "10000 shrunk copies already exist",
+        ),
+    })
+}
+
+fn output_stem(input: &Path) -> &str {
+    input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("book")
+}
+
+fn output_candidate(dir: &Path, stem: &str, attempt: u32) -> (String, PathBuf, PathBuf) {
+    let final_name = if attempt == 1 {
+        format!("{stem} (shrunk).epub")
+    } else {
+        format!("{stem} (shrunk {attempt}).epub")
+    };
+    let final_path = dir.join(&final_name);
+    let part_path = dir.join(format!("{final_name}.part"));
+    (final_name, final_path, part_path)
+}
+
 struct WriteOutcome {
     images_recompressed: usize,
     images_kept: usize,
 }
 
-fn write_shrunk<R: Read + std::io::Seek>(
+fn write_shrunk<R: Read + Seek, W: Write + Seek>(
     archive: &mut ZipArchive<R>,
-    out_file: File,
+    out: W,
     quality: Quality,
     progress: &mut impl FnMut(Progress<'_>),
-) -> Result<WriteOutcome, ZipError> {
-    let mut writer = ZipWriter::new(BufWriter::new(out_file));
+) -> Result<(WriteOutcome, W), ZipError> {
+    let mut writer = ZipWriter::new(out);
     let mut outcome = WriteOutcome {
         images_recompressed: 0,
         images_kept: 0,
@@ -311,8 +385,68 @@ fn write_shrunk<R: Read + std::io::Seek>(
         }
     }
 
-    writer.finish()?.flush()?;
-    Ok(outcome)
+    let mut out = writer.finish()?;
+    out.flush()?;
+    Ok((outcome, out))
+}
+
+/// A `Write + Seek` sink that only counts bytes, used by dry runs so no file
+/// or temporary file is created.
+struct CountingSink {
+    position: u64,
+    length: u64,
+}
+
+impl CountingSink {
+    fn new() -> Self {
+        Self {
+            position: 0,
+            length: 0,
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.length
+    }
+}
+
+impl Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let end = self
+            .position
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow"))?;
+        self.position = end;
+        if end > self.length {
+            self.length = end;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for CountingSink {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(offset) => offset as i128,
+            SeekFrom::Current(offset) => self.position as i128 + offset as i128,
+            SeekFrom::End(offset) => self.length as i128 + offset as i128,
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "negative seek",
+            ));
+        }
+        self.position = next as u64;
+        if self.position > self.length {
+            self.length = self.position;
+        }
+        Ok(self.position)
+    }
 }
 
 fn read_entry<R: Read + std::io::Seek>(
