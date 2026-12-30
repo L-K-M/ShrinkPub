@@ -189,7 +189,7 @@ fn shrinks_a_fixture_epub_without_leaving_anything_behind() {
             < entry_bytes(&input, "OEBPS/images/chart.png").len()
     );
 
-    // Non-image entries are copied bit-for-bit.
+    // Non-image entries decompress to exactly the same bytes.
     assert_eq!(
         entry_bytes(&report.output_path, "OEBPS/chapter1.xhtml"),
         CHAPTER_XHTML.as_bytes()
@@ -237,6 +237,82 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
         .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
         .collect();
     assert_eq!(names.iter().filter(|n| n.as_str() == "mimetype").count(), 1);
+}
+
+#[test]
+fn compressible_stored_text_entries_are_deflated_transparently() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("Formulas.epub");
+    let formula = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>{}</text></svg>",
+        "x = (-b ± sqrt(b² - 4ac)) / 2a; ".repeat(600)
+    );
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/formula.svg",
+                data: formula.as_bytes().to_vec(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+
+    assert!(
+        report.output_bytes < report.input_bytes,
+        "stored compressible text should not be copied at its original size: {} -> {}",
+        report.input_bytes,
+        report.output_bytes
+    );
+    assert_eq!(
+        entry_bytes(&report.output_path, "OEBPS/formula.svg"),
+        formula.as_bytes(),
+        "only the zip representation may change, never the entry bytes"
+    );
+    let mut archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
+    let packed = archive.by_name("OEBPS/formula.svg").unwrap();
+    assert_eq!(packed.compression(), CompressionMethod::Deflated);
+}
+
+#[test]
+fn binary_payload_with_text_extension_stays_stored_and_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("Encrypted.epub");
+    let mut payload = b"\xff\xfe\x00binary-looking payload".to_vec();
+    payload.extend(0u8..=255);
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/payload.svg",
+                data: payload.clone(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+
+    assert_eq!(
+        entry_bytes(&report.output_path, "OEBPS/payload.svg"),
+        payload
+    );
+    assert_eq!(report.text_entries_deflated, 0);
+    let mut archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
+    let entry = archive.by_name("OEBPS/payload.svg").unwrap();
+    assert_eq!(entry.compression(), CompressionMethod::Stored);
 }
 
 #[test]

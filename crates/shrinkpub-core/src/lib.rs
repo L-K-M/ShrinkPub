@@ -14,7 +14,9 @@
 //!   a half-written file masquerading as a finished book.
 //! - **Recompression can only help**: an image is replaced only when the
 //!   re-encoded version is strictly smaller; otherwise the original bytes are
-//!   copied through raw. Non-image entries are always copied bit-for-bit.
+//!   copied through raw. Stored textual entries may be deflated transparently
+//!   (their decompressed bytes are unchanged); other non-image entries are
+//!   copied bit-for-bit.
 //! - **The output is spec-compliant**: the `mimetype` entry comes first and
 //!   is stored uncompressed, as OCF requires — even when the source got that
 //!   wrong.
@@ -36,6 +38,13 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 /// attempt, so a pathological entry cannot balloon memory.
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Textual entries are recompressed only inside these bounds. Tiny entries
+/// cannot pay for deflate's framing; huge ones stay streamed byte-for-byte
+/// instead of being buffered.
+const MIN_TEXT_ENTRY_BYTES: u64 = 256;
+const MAX_TEXT_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const TEXT_DEFLATE_LEVEL: i64 = 9;
+
 const EPUB_MIMETYPE: &str = "application/epub+zip";
 
 /// Emitted once per zip entry as it is about to be processed.
@@ -56,6 +65,8 @@ pub struct ShrinkReport {
     pub images_recompressed: usize,
     /// Images kept as-is (re-encoding failed or was not smaller).
     pub images_kept: usize,
+    /// Stored textual entries rewritten as deflate (same bytes when read).
+    pub text_entries_deflated: usize,
     pub entries_total: usize,
 }
 
@@ -149,6 +160,7 @@ pub fn shrink_epub(
         output_bytes,
         images_recompressed: result.images_recompressed,
         images_kept: result.images_kept,
+        text_entries_deflated: result.text_entries_deflated,
         entries_total: archive.len(),
     })
 }
@@ -233,6 +245,31 @@ fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
 struct WriteOutcome {
     images_recompressed: usize,
     images_kept: usize,
+    text_entries_deflated: usize,
+}
+
+/// EPUB text and vector payload whose zip representation can safely change:
+/// the bytes a reader decompresses remain exactly the same.
+fn is_text_entry_name(name: &str) -> bool {
+    let Some(ext) = name.rsplit('.').next() else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "xhtml"
+            | "html"
+            | "htm"
+            | "xml"
+            | "opf"
+            | "ncx"
+            | "css"
+            | "svg"
+            | "txt"
+            | "js"
+            | "json"
+            | "smil"
+            | "xpgt"
+    )
 }
 
 fn write_shrunk<R: Read + std::io::Seek>(
@@ -245,6 +282,7 @@ fn write_shrunk<R: Read + std::io::Seek>(
     let mut outcome = WriteOutcome {
         images_recompressed: 0,
         images_kept: 0,
+        text_entries_deflated: 0,
     };
 
     // OCF 3.3 §3.3: first entry, named "mimetype", stored, no extra field.
@@ -256,11 +294,16 @@ fn write_shrunk<R: Read + std::io::Seek>(
 
     let total = archive.len();
     for index in 0..total {
-        let (name, is_image_file) = {
+        let (name, is_image_file, text_options) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
             let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
-            (name, is_image_file)
+            let is_text_candidate = !raw.is_dir()
+                && raw.compression() == CompressionMethod::Stored
+                && (MIN_TEXT_ENTRY_BYTES..=MAX_TEXT_ENTRY_BYTES).contains(&raw.size())
+                && is_text_entry_name(&name);
+            let text_options = is_text_candidate.then(|| raw.options());
+            (name, is_image_file, text_options)
         };
         progress(Progress {
             index,
@@ -272,12 +315,27 @@ fn write_shrunk<R: Read + std::io::Seek>(
             continue; // already written, canonically
         }
         if !is_image_file {
+            if let Some(options) = text_options {
+                if let Some(text) = read_entry(archive, index, MAX_TEXT_ENTRY_BYTES) {
+                    if std::str::from_utf8(&text).is_ok() {
+                        writer.start_file(
+                            &*name,
+                            options
+                                .compression_method(CompressionMethod::Deflated)
+                                .compression_level(Some(TEXT_DEFLATE_LEVEL)),
+                        )?;
+                        writer.write_all(&text)?;
+                        outcome.text_entries_deflated += 1;
+                        continue;
+                    }
+                }
+            }
             let raw = archive.by_index_raw(index)?;
             writer.raw_copy_file(raw)?;
             continue;
         }
 
-        match read_entry(archive, index) {
+        match read_entry(archive, index, MAX_IMAGE_BYTES) {
             Some(original) => {
                 let kind = image_codec::image_kind(&name).expect("checked above");
                 let smaller = image_codec::recompress(kind, &original, quality)
@@ -318,12 +376,20 @@ fn write_shrunk<R: Read + std::io::Seek>(
 fn read_entry<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
+    max_bytes: u64,
 ) -> Option<Vec<u8>> {
-    let mut entry = archive.by_index(index).ok()?;
-    if entry.size() > MAX_IMAGE_BYTES {
+    let entry = archive.by_index(index).ok()?;
+    if entry.size() > max_bytes {
         return None;
     }
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::with_capacity(entry.size().min(max_bytes) as usize);
+    // Enforce the budget at the read itself, not only against the central
+    // directory. Its sizes are attacker-controlled metadata, so the engine
+    // should not depend on the zip reader's exact enforcement behavior.
+    let mut limited = entry.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
     Some(buf)
 }

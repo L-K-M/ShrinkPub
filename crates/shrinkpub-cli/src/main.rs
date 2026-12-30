@@ -74,7 +74,7 @@ fn main() -> ExitCode {
 
 fn summarize(input: &std::path::Path, report: &ShrinkReport) -> String {
     format!(
-        "{} -> {} ({} -> {}, saved {}, {} images recompressed, {} kept as-is)",
+        "{} -> {} ({} -> {}, saved {}, {} images recompressed, {} kept as-is{})",
         input.display(),
         report.output_path.display(),
         format_bytes(report.input_bytes),
@@ -82,6 +82,7 @@ fn summarize(input: &std::path::Path, report: &ShrinkReport) -> String {
         format_saving(report.input_bytes, report.output_bytes),
         report.images_recompressed,
         report.images_kept,
+        text_summary(report.text_entries_deflated),
     )
 }
 
@@ -98,6 +99,14 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn text_summary(count: usize) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        format!(", {count} text entries deflated")
     }
 }
 
@@ -127,6 +136,12 @@ mod tests {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(999), "999 B");
         assert_eq!(format_bytes(4 * 1024 * 1024 + 200 * 1024), "4.2 MiB");
+    }
+
+    #[test]
+    fn summarizes_deflated_text_only_when_present() {
+        assert_eq!(text_summary(0), "");
+        assert_eq!(text_summary(3), ", 3 text entries deflated");
     }
 
     #[test]

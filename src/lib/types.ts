@@ -29,6 +29,7 @@ export interface ShrinkOutcome {
   output_bytes: number;
   images_recompressed: number;
   images_kept: number;
+  text_entries_deflated: number;
   entries_total: number;
 }
 

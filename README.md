@@ -60,7 +60,9 @@ cargo run -p shrinkpub-cli -- --quality low Book1.epub Book2.epub
 EPUBs are zip containers whose weight is almost entirely JPEG/PNG payload.
 ShrinkPub re-encodes JPEGs at the tier's quality, palette-quantizes PNGs, and
 downscales oversized images at the lower tiers — then keeps whichever version
-is smaller, byte for byte. Everything else in the book is copied through
-untouched, and the output container is OCF-compliant (`mimetype` first, stored)
+is smaller, byte for byte. Compressible text and SVG entries stored without
+zip compression are deflated transparently (their decompressed bytes are
+unchanged); everything else in the book is copied through untouched, and the
+output container is OCF-compliant (`mimetype` first, stored)
 even when the source wasn't. See [MODERNIZATION.md](./MODERNIZATION.md) for the
 full design (and the audit of the Electron app this replaced).

@@ -139,8 +139,9 @@ src/                    Svelte 5 frontend: drop zone, quality picker, per-file r
   the tier's quality, PNGs are palette-quantized (imagequant + lodepng — all pure
   Rust, no fragile prebuilt binaries), oversized images are downscaled at lower
   tiers, and **every recompressed entry is kept only if it is actually smaller** —
-  otherwise the original bytes are copied through verbatim (fixes §2.2). Non-image
-  entries are copied bit-for-bit.
+  otherwise the original bytes are copied through verbatim (fixes §2.2). Stored
+  textual entries are transparently deflated when safe (their decompressed bytes
+  are unchanged); all other non-image entries are copied bit-for-bit.
   The output writes `mimetype` first, stored, per OCF (fixes §2.4), and is named
   `Book (shrunk).epub` (…`(shrunk 2)`, … on collision) — written via a `.part`
   sibling renamed on completion, so an interrupted run never leaves a file that
