@@ -64,23 +64,57 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
 }
 
 fn encode_jpeg(img: &DynamicImage, jpeg_quality: u8) -> Option<Vec<u8>> {
+    if let DynamicImage::ImageLuma8(luma) = img {
+        let width = u16::try_from(luma.width()).ok()?;
+        let height = u16::try_from(luma.height()).ok()?;
+        let mut out = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, jpeg_quality);
+        encoder.set_optimized_huffman_tables(true);
+        encoder
+            .encode(luma.as_raw(), width, height, ColorType::Luma)
+            .ok()?;
+        return Some(out);
+    }
+
     // JPEG has no alpha; to_rgb8 drops it (EPUB JPEGs never carry meaningful
     // alpha anyway). Re-encoding also strips metadata, which is intended.
     let rgb = img.to_rgb8();
+    let sampling = if has_sharp_colour_edges(rgb.as_raw(), rgb.width(), rgb.height()) {
+        SamplingFactor::F_1_1
+    } else {
+        SamplingFactor::F_2_2
+    };
+    encode_rgb_interleaved(&rgb, jpeg_quality, sampling)
+}
+
+/// Encode RGB with optimized tables and fold the three component scans into
+/// one interleaved scan. Falls back to standard tables, which are already
+/// interleaved, if the scan rewrite meets anything unexpected.
+fn encode_rgb_interleaved(
+    rgb: &image::RgbImage,
+    jpeg_quality: u8,
+    sampling: SamplingFactor,
+) -> Option<Vec<u8>> {
+    let optimised = encode_jpeg_variant(rgb, jpeg_quality, sampling, true)?;
+    if let Some(interleaved) = crate::jpeg_interleave::interleave_three_scans(&optimised) {
+        return Some(interleaved);
+    }
+    encode_jpeg_variant(rgb, jpeg_quality, sampling, false)
+}
+
+fn encode_jpeg_variant(
+    rgb: &image::RgbImage,
+    jpeg_quality: u8,
+    sampling: SamplingFactor,
+    optimise_tables: bool,
+) -> Option<Vec<u8>> {
     let width = u16::try_from(rgb.width()).ok()?;
     let height = u16::try_from(rgb.height()).ok()?;
     let mut out = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, jpeg_quality);
-    // Optimised tables save several percent with no visible change; see the
-    // measurement in the pull request. Progressive scans made files larger in
-    // this encoder and are left off.
-    encoder.set_optimized_huffman_tables(true);
+    encoder.set_optimized_huffman_tables(optimise_tables);
     encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
-    if has_sharp_colour_edges(rgb.as_raw(), rgb.width(), rgb.height()) {
-        encoder.set_sampling_factor(SamplingFactor::F_1_1);
-    } else {
-        encoder.set_sampling_factor(SamplingFactor::F_2_2);
-    }
+    encoder.set_sampling_factor(sampling);
     encoder
         .encode(rgb.as_raw(), width, height, ColorType::Rgb)
         .ok()?;
@@ -258,6 +292,7 @@ mod tests {
         });
         let out = encode_test_jpeg(&DynamicImage::ImageRgb8(img));
         assert_eq!(jpeg_sof_sampling(&out), (1, 1));
+        assert_eq!(jpeg_sos_component_counts(&out), Some(vec![3]));
 
         // A flat-colour comic panel with dark outlines.
         let comic = image::RgbImage::from_fn(200, 160, |x, y| {
@@ -269,6 +304,7 @@ mod tests {
         });
         let out = encode_test_jpeg(&DynamicImage::ImageRgb8(comic));
         assert_eq!(jpeg_sof_sampling(&out), (1, 1));
+        assert_eq!(jpeg_sos_component_counts(&out), Some(vec![3]));
     }
 
     #[test]
@@ -287,6 +323,172 @@ mod tests {
         ));
         let out = encode_test_jpeg(&DynamicImage::ImageRgb8(img));
         assert_eq!(jpeg_sof_sampling(&out), (2, 2));
+        assert_eq!(jpeg_sos_component_counts(&out), Some(vec![3]));
+    }
+
+    fn jpeg_sos_component_counts(data: &[u8]) -> Option<Vec<u8>> {
+        if data.get(0..2) != Some(&[0xFF, 0xD8]) {
+            return None;
+        }
+        let mut pos = 2usize;
+        let mut counts = Vec::new();
+        loop {
+            if *data.get(pos)? != 0xFF {
+                return None;
+            }
+            while data.get(pos) == Some(&0xFF) {
+                pos += 1;
+            }
+            let marker = *data.get(pos)?;
+            pos += 1;
+            match marker {
+                0xD9 => return Some(counts),
+                0xDA => {
+                    let length =
+                        usize::from(u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]));
+                    if length < 6 {
+                        return None;
+                    }
+                    counts.push(*data.get(pos + 2)?);
+                    pos += length;
+                    loop {
+                        let byte = *data.get(pos)?;
+                        if byte != 0xFF {
+                            pos += 1;
+                            continue;
+                        }
+                        if data.get(pos + 1) == Some(&0x00) {
+                            pos += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                0xD8 | 0x01 | 0xD0..=0xD7 => {}
+                _ => {
+                    let length =
+                        usize::from(u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]));
+                    if length < 2 {
+                        return None;
+                    }
+                    pos += length;
+                }
+            }
+        }
+    }
+
+    fn jpeg_first_component_sampling(data: &[u8]) -> Option<u8> {
+        let mut pos = 2usize;
+        loop {
+            if *data.get(pos)? != 0xFF {
+                return None;
+            }
+            while data.get(pos) == Some(&0xFF) {
+                pos += 1;
+            }
+            let marker = *data.get(pos)?;
+            pos += 1;
+            let length = usize::from(u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]));
+            if marker == 0xC0 {
+                return data.get(pos + 2 + 7).copied();
+            }
+            if marker == 0xDA {
+                return None;
+            }
+            pos += length;
+        }
+    }
+
+    fn test_grey(width: u32, height: u32) -> DynamicImage {
+        DynamicImage::ImageLuma8(image::GrayImage::from_fn(width, height, |x, y| {
+            image::Luma([((x * 7 + y * 11) % 256) as u8])
+        }))
+    }
+
+    fn test_colour(width: u32, height: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
+            if ((x / 8) + (y / 8)) % 2 == 0 {
+                image::Rgb([210, 30, 30])
+            } else {
+                image::Rgb([30, 50, 210])
+            }
+        }))
+    }
+
+    fn test_smooth(width: u32, height: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([
+                (x * 255 / width.max(1)) as u8,
+                (y * 255 / height.max(1)) as u8,
+                ((x + y) * 255 / (width + height).max(1)) as u8,
+            ])
+        }))
+    }
+
+    fn decoded_mae(source: &DynamicImage, encoded: &[u8]) -> f32 {
+        let decoded = image::load_from_memory(encoded).unwrap();
+        if matches!(source, DynamicImage::ImageLuma8(_)) {
+            let a = source.to_luma8();
+            let b = decoded.to_luma8();
+            assert_eq!(a.dimensions(), b.dimensions());
+            let mut total = 0u64;
+            for (pa, pb) in a.pixels().zip(b.pixels()) {
+                total += u64::from(pa[0].abs_diff(pb[0]));
+            }
+            total as f32 / a.pixels().len() as f32
+        } else {
+            let a = source.to_rgb8();
+            let b = decoded.to_rgb8();
+            assert_eq!(a.dimensions(), b.dimensions());
+            let mut total = 0u64;
+            for (pa, pb) in a.pixels().zip(b.pixels()) {
+                for channel in 0..3 {
+                    total += u64::from(pa[channel].abs_diff(pb[channel]));
+                }
+            }
+            total as f32 / (a.pixels().len() * 3) as f32
+        }
+    }
+
+    #[test]
+    fn written_jpegs_have_one_interleaved_scan_and_roundtrip() {
+        let sizes = [
+            (1u32, 1u32),
+            (7, 9),
+            (16, 16),
+            (17, 33),
+            (250, 1000),
+            (1000, 2000),
+        ];
+        for (width, height) in sizes {
+            let grey = test_grey(width, height);
+            let grey_jpeg = encode_jpeg(&grey, 70).unwrap();
+            assert_eq!(jpeg_sos_component_counts(&grey_jpeg), Some(vec![1]));
+            assert!(
+                decoded_mae(&grey, &grey_jpeg) < 30.0,
+                "grey {width}x{height}"
+            );
+
+            let colour = test_colour(width, height);
+            let rgb = colour.to_rgb8();
+            let jpeg_444 = encode_rgb_interleaved(&rgb, 70, SamplingFactor::F_1_1).unwrap();
+            assert_eq!(jpeg_sos_component_counts(&jpeg_444), Some(vec![3]));
+            assert_eq!(jpeg_first_component_sampling(&jpeg_444), Some(0x11));
+            assert!(
+                decoded_mae(&colour, &jpeg_444) < 30.0,
+                "444 {width}x{height}"
+            );
+
+            let smooth = test_smooth(width, height);
+            let rgb = smooth.to_rgb8();
+            let jpeg_420 = encode_rgb_interleaved(&rgb, 70, SamplingFactor::F_2_2).unwrap();
+            assert_eq!(jpeg_sos_component_counts(&jpeg_420), Some(vec![3]));
+            assert_eq!(jpeg_first_component_sampling(&jpeg_420), Some(0x22));
+            assert!(
+                decoded_mae(&smooth, &jpeg_420) < 30.0,
+                "420 {width}x{height}"
+            );
+        }
     }
 
     #[test]

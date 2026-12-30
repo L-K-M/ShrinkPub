@@ -20,6 +20,7 @@
 //!   wrong.
 
 mod image_codec;
+mod jpeg_interleave;
 mod quality;
 
 pub use quality::Quality;
