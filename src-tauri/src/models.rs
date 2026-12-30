@@ -40,5 +40,6 @@ pub struct ShrinkOutcome {
     pub output_bytes: u64,
     pub images_recompressed: usize,
     pub images_kept: usize,
+    pub texts_repacked: usize,
     pub entries_total: usize,
 }

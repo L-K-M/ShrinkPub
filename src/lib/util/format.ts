@@ -15,3 +15,8 @@ export function formatSaving(inputBytes: number, outputBytes: number): string | 
   if (inputBytes <= 0 || outputBytes >= inputBytes) return null;
   return `${Math.round(((inputBytes - outputBytes) / inputBytes) * 100)}%`;
 }
+
+/** Group thousands for counts ("2,273"). */
+export function formatCount(value: number): string {
+  return value.toLocaleString('en-US');
+}

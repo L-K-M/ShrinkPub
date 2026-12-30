@@ -42,17 +42,9 @@ const EPUB_MIMETYPE: &str = "application/epub+zip";
 /// packing instead of being decompressed into memory for a deflate retry.
 const MAX_TEXT_REWRITE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Only larger text entries get the extra level-9 attempt; for small files the
-/// default deflate level is usually as good or better and the retry is not
-/// worth its time.
-const MIN_LEVEL9_BYTES: usize = 64 * 1024;
-
-/// How many large already-deflated text entries to probe with level 9 before
-/// stopping when the smaller stream does not improve enough to pay for it.
-const LEVEL9_PROBE_ENTRIES: usize = 4;
-
-/// Entry extensions that are normally plain text and can benefit from a
-/// higher deflate level. Images, fonts, audio and video are not listed.
+/// Entry extensions that are normally plain text and can benefit from being
+/// packed at the default deflate level. Images, fonts, audio and video are not
+/// listed.
 const TEXT_EXTENSIONS: [&str; 11] = [
     "xhtml", "html", "htm", "xml", "opf", "ncx", "css", "svg", "txt", "js", "json",
 ];
@@ -82,6 +74,9 @@ pub struct ShrinkReport {
     pub images_recompressed: usize,
     /// Images kept as-is (re-encoding failed or was not smaller).
     pub images_kept: usize,
+    /// Text entries repacked at the default deflate level because it was
+    /// smaller than their original compressed payload.
+    pub texts_repacked: usize,
     pub entries_total: usize,
 }
 
@@ -175,6 +170,7 @@ pub fn shrink_epub(
         output_bytes,
         images_recompressed: result.images_recompressed,
         images_kept: result.images_kept,
+        texts_repacked: result.texts_repacked,
         entries_total: archive.len(),
     })
 }
@@ -259,6 +255,7 @@ fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
 struct WriteOutcome {
     images_recompressed: usize,
     images_kept: usize,
+    texts_repacked: usize,
 }
 
 fn write_shrunk<R: Read + std::io::Seek>(
@@ -271,6 +268,7 @@ fn write_shrunk<R: Read + std::io::Seek>(
     let mut outcome = WriteOutcome {
         images_recompressed: 0,
         images_kept: 0,
+        texts_repacked: 0,
     };
 
     // OCF 3.3 §3.3: first entry, named "mimetype", stored, no extra field.
@@ -281,20 +279,8 @@ fn write_shrunk<R: Read + std::io::Seek>(
     writer.write_all(EPUB_MIMETYPE.as_bytes())?;
 
     let total = archive.len();
-    let mut level9_probe_seen = 0usize;
-    let mut level9_probe_source = 0u64;
-    let mut level9_probe_saved = 0u64;
-    let mut level9_worth_retrying = true;
     for index in 0..total {
-        let (
-            name,
-            is_image_file,
-            is_text_file,
-            source_method,
-            source_compressed,
-            source_date,
-            source_mode,
-        ) = {
+        let (name, is_image_file, is_text_file, source_compressed, source_date, source_mode) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
             let is_dir = raw.is_dir();
@@ -304,7 +290,6 @@ fn write_shrunk<R: Read + std::io::Seek>(
                 name,
                 is_image_file,
                 is_text_file,
-                raw.compression(),
                 raw.compressed_size(),
                 raw.last_modified(),
                 raw.unix_mode(),
@@ -320,45 +305,16 @@ fn write_shrunk<R: Read + std::io::Seek>(
             continue; // already written, canonically
         }
         if !is_image_file {
-            let already_deflated = source_method == CompressionMethod::Deflated;
             if is_text_file {
                 if let Some(original) = read_entry_limited(archive, index, MAX_TEXT_REWRITE_BYTES) {
-                    let mut chosen =
-                        compress_text(&name, &original, None, source_date, source_mode);
-                    let default_size = chosen.as_ref().map(|candidate| candidate.compressed_size);
-                    let try_level9 = original.len() >= MIN_LEVEL9_BYTES
-                        && (!already_deflated || level9_worth_retrying);
-                    if try_level9 {
-                        if let Some(alt) =
-                            compress_text(&name, &original, Some(9), source_date, source_mode)
-                        {
-                            let best_before = default_size.unwrap_or(source_compressed);
-                            let gain = best_before.saturating_sub(alt.compressed_size);
-                            if already_deflated {
-                                level9_probe_seen += 1;
-                                level9_probe_source =
-                                    level9_probe_source.saturating_add(source_compressed);
-                                level9_probe_saved = level9_probe_saved.saturating_add(gain);
-                                if level9_probe_seen >= LEVEL9_PROBE_ENTRIES
-                                    && level9_probe_saved.saturating_mul(200) < level9_probe_source
-                                {
-                                    level9_worth_retrying = false;
-                                }
-                            }
-                            if chosen.as_ref().is_none_or(|candidate| {
-                                alt.compressed_size < candidate.compressed_size
-                            }) {
-                                chosen = Some(alt);
-                            }
-                        }
-                    }
-                    if let Some(best) =
-                        chosen.filter(|candidate| candidate.compressed_size < source_compressed)
+                    if let Some(best) = compress_text(&name, &original, source_date, source_mode)
+                        .filter(|candidate| candidate.compressed_size < source_compressed)
                     {
                         let mut small_archive =
                             ZipArchive::new(std::io::Cursor::new(best.archive.as_slice()))?;
                         let raw = small_archive.by_index_raw(0)?;
                         writer.raw_copy_file(raw)?;
+                        outcome.texts_repacked += 1;
                         continue;
                     }
                 }
@@ -379,12 +335,7 @@ fn write_shrunk<R: Read + std::io::Seek>(
                         // CPU for ~0 gain, so store it.
                         writer.start_file(
                             &*name,
-                            entry_options(
-                                CompressionMethod::Stored,
-                                None,
-                                source_date,
-                                source_mode,
-                            ),
+                            entry_options(CompressionMethod::Stored, source_date, source_mode),
                         )?;
                         writer.write_all(&recompressed)?;
                         outcome.images_recompressed += 1;
@@ -448,14 +399,13 @@ struct TextCandidate {
 fn compress_text(
     name: &str,
     data: &[u8],
-    level: Option<i64>,
     last_modified: Option<zip::DateTime>,
     unix_mode: Option<u32>,
 ) -> Option<TextCandidate> {
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
-        let options = entry_options(CompressionMethod::Deflated, level, last_modified, unix_mode);
+        let options = entry_options(CompressionMethod::Deflated, last_modified, unix_mode);
         zip.start_file(name, options).ok()?;
         zip.write_all(data).ok()?;
         zip.finish().ok()?;
@@ -471,14 +421,10 @@ fn compress_text(
 
 fn entry_options(
     compression: CompressionMethod,
-    level: Option<i64>,
     last_modified: Option<zip::DateTime>,
     unix_mode: Option<u32>,
 ) -> SimpleFileOptions {
     let mut options = SimpleFileOptions::default().compression_method(compression);
-    if let Some(level) = level {
-        options = options.compression_level(Some(level));
-    }
     if let Some(last_modified) = last_modified {
         options = options.last_modified_time(last_modified);
     }

@@ -496,6 +496,7 @@ fn compressible_text_is_repacked_without_changing_its_bytes() {
 
     let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
     assert!(report.output_bytes < report.input_bytes);
+    assert_eq!(report.texts_repacked, 1);
 
     let mut archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
     let decompressed = {
@@ -582,6 +583,7 @@ fn large_single_text_entry_above_eight_mib_is_repacked() {
 
     let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
     assert!(report.output_bytes < report.input_bytes);
+    assert_eq!(report.texts_repacked, 1);
     assert_eq!(
         entry_bytes(&report.output_path, "OEBPS/book.xhtml"),
         text.as_bytes()
