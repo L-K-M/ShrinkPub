@@ -148,38 +148,31 @@ pub fn shrink_epub(
         })?;
     validate_epub(&mut archive, input)?;
 
-    // Claim a slot, write the book into its `.part` sibling, then link it to
-    // the final name without replacing anything. If another writer took the
-    // final name while we were working, discard our part and try the next
-    // suffix; this keeps the no-overwrite guarantee under races.
-    let (final_path, result) = loop {
-        let OutputSlot {
-            final_path,
-            part_path,
-            part_file,
-        } = create_output(input)?;
-        let result = match write_shrunk(&mut archive, part_file, quality, &mut progress) {
-            Ok(result) => result,
-            Err(source) => {
-                // Never leave a half-written book behind.
-                let _ = fs::remove_file(&part_path);
-                return Err(map_write_error(input, &final_path, source));
-            }
-        };
-
-        match finalize_output(&part_path, &final_path) {
-            FinalizeOutcome::Done => break (final_path, result),
-            FinalizeOutcome::NameTaken => {
-                let _ = fs::remove_file(&part_path);
-                continue;
-            }
-            FinalizeOutcome::Failed(source) => {
-                let _ = fs::remove_file(&part_path);
-                return Err(ShrinkError::CreateOutput {
-                    path: final_path,
-                    source,
-                });
-            }
+    // Claim a slot and write the book into its `.part` sibling. Publishing
+    // links that finished part to the first free final name without replacing
+    // anything; if a name was taken while we wrote, the part is reused and
+    // only the name advances, so the book is never compressed twice.
+    let OutputSlot {
+        final_path: initial_final_path,
+        part_path,
+        part_file,
+    } = create_output(input)?;
+    let result = match write_shrunk(&mut archive, part_file, quality, &mut progress) {
+        Ok(result) => result,
+        Err(source) => {
+            // Never leave a half-written book behind.
+            let _ = fs::remove_file(&part_path);
+            return Err(map_write_error(input, &initial_final_path, source));
+        }
+    };
+    let final_path = match publish_output(input, &part_path) {
+        Ok(final_path) => final_path,
+        Err(source) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(ShrinkError::CreateOutput {
+                path: initial_final_path,
+                source,
+            });
         }
     };
 
@@ -230,6 +223,38 @@ enum FinalizeOutcome {
     Done,
     NameTaken,
     Failed(std::io::Error),
+}
+
+/// Give a finished `.part` file the first free numbered name next to the
+/// input, without replacing anything and without rewriting the part. Names
+/// whose `.part` is owned by another run are left alone; a race at link time
+/// simply advances to the next candidate.
+fn publish_output(input: &Path, part_path: &Path) -> Result<PathBuf, std::io::Error> {
+    let dir = input.parent().unwrap_or_else(|| Path::new("."));
+    let raw_stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("book");
+
+    for attempt in 1..10_000u32 {
+        let (final_path, candidate_part_path) = output_candidate(dir, raw_stem, attempt);
+        if final_path.exists() {
+            continue;
+        }
+        if candidate_part_path != part_path && candidate_part_path.exists() {
+            continue;
+        }
+        match finalize_output(part_path, &final_path) {
+            FinalizeOutcome::Done => return Ok(final_path),
+            FinalizeOutcome::NameTaken => continue,
+            FinalizeOutcome::Failed(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "10000 shrunk copies already exist",
+    ))
 }
 
 /// Publish the finished `.part` under its final name without ever replacing
@@ -367,7 +392,7 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
 
 /// Claim a collision-free output slot next to the input. The `.part` file is
 /// claimed with `create_new`, which makes the probe atomic against concurrent
-/// shrinks; the final name is only ever created by the end-of-shrink rename.
+/// shrinks; the final name is only ever created at publish time.
 /// An existing `.part` (a concurrent run, or junk from a killed process) is
 /// never touched — the next numbered name is used instead.
 fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
@@ -379,21 +404,10 @@ fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
         .unwrap_or("book");
 
     for attempt in 1..10_000u32 {
-        let suffix = if attempt == 1 {
-            " (shrunk).epub".to_string()
-        } else {
-            format!(" (shrunk {attempt}).epub")
-        };
-        // Leave room for both the final name and its `.part` sibling so an
-        // input right at NAME_MAX can still be shrunk.
-        let max_stem_bytes = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len() + ".part".len());
-        let stem = truncate_utf8(raw_stem, max_stem_bytes);
-        let final_name = format!("{stem}{suffix}");
-        let final_path = dir.join(&final_name);
+        let (final_path, part_path) = output_candidate(dir, raw_stem, attempt);
         if final_path.exists() {
             continue;
         }
-        let part_path = dir.join(format!("{final_name}.part"));
         match File::create_new(&part_path) {
             Ok(part_file) => {
                 return Ok(OutputSlot {
@@ -411,18 +425,30 @@ fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
             }
         }
     }
-    let suffix = " (shrunk).epub";
-    let max_stem_bytes = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len() + ".part".len());
+    let (path, _) = output_candidate(dir, raw_stem, 1);
     Err(ShrinkError::CreateOutput {
-        path: dir.join(format!(
-            "{}{suffix}",
-            truncate_utf8(raw_stem, max_stem_bytes)
-        )),
+        path,
         source: std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "10000 shrunk copies already exist",
         ),
     })
+}
+
+/// Names for one numbered output slot, leaving room for both the final name
+/// and its `.part` sibling so an input right at NAME_MAX can still be shrunk.
+fn output_candidate(dir: &Path, raw_stem: &str, attempt: u32) -> (PathBuf, PathBuf) {
+    let suffix = if attempt == 1 {
+        " (shrunk).epub".to_string()
+    } else {
+        format!(" (shrunk {attempt}).epub")
+    };
+    let max_stem_bytes = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len() + ".part".len());
+    let stem = truncate_utf8(raw_stem, max_stem_bytes);
+    let final_name = format!("{stem}{suffix}");
+    let final_path = dir.join(&final_name);
+    let part_path = dir.join(format!("{final_name}.part"));
+    (final_path, part_path)
 }
 
 struct WriteOutcome {

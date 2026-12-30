@@ -459,17 +459,23 @@ fn a_file_appearing_during_the_shrink_is_never_overwritten() {
     let input = standard_fixture(dir.path(), "Book.epub");
     let racing = dir.path().join("Book (shrunk).epub");
     let mut raced = false;
+    let mut progress_starts = 0;
 
-    let report = shrink_epub(&input, Quality::Atrocious, |_| {
-        if !raced {
-            fs::write(&racing, b"someone else's file").unwrap();
-            raced = true;
+    let report = shrink_epub(&input, Quality::Atrocious, |progress| {
+        if progress.index == 0 {
+            progress_starts += 1;
+            if !raced {
+                fs::write(&racing, b"someone else's file").unwrap();
+                raced = true;
+            }
         }
     })
     .unwrap();
 
     assert_eq!(fs::read(&racing).unwrap(), b"someone else's file");
     assert_eq!(report.output_path, dir.path().join("Book (shrunk 2).epub"));
+    assert_eq!(progress_starts, 1, "the book must not be compressed twice");
+    assert!(!dir.path().join("Book (shrunk).epub.part").exists());
     assert!(!dir.path().join("Book (shrunk 2).epub.part").exists());
 }
 
