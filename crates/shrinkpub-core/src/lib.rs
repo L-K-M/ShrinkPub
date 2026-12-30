@@ -36,6 +36,22 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 /// attempt, so a pathological entry cannot balloon memory.
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Recompressing an image for a handful of bytes is not worth losing a
+/// generation of quality. Require at least 5% saved, and either a kilobyte of
+/// savings or at least 20% of a small picture (so a book of hundreds of small
+/// diagrams still benefits).
+const MIN_SAVING_BYTES: usize = 1024;
+const MIN_SAVING_PERCENT: usize = 5;
+const LARGE_SAVING_PERCENT: usize = 20;
+
+fn is_meaningful_saving(original_len: usize, new_len: usize) -> bool {
+    let Some(saved) = original_len.checked_sub(new_len) else {
+        return false;
+    };
+    saved * 100 >= original_len * MIN_SAVING_PERCENT
+        && (saved >= MIN_SAVING_BYTES || saved * 100 >= original_len * LARGE_SAVING_PERCENT)
+}
+
 const EPUB_MIMETYPE: &str = "application/epub+zip";
 
 /// Emitted once per zip entry as it is about to be processed.
@@ -281,7 +297,7 @@ fn write_shrunk<R: Read + std::io::Seek>(
             Some(original) => {
                 let kind = image_codec::image_kind(&name).expect("checked above");
                 let smaller = image_codec::recompress(kind, &original, quality)
-                    .filter(|re| re.len() < original.len());
+                    .filter(|re| is_meaningful_saving(original.len(), re.len()));
                 match smaller {
                     Some(recompressed) => {
                         // Already-compressed payload: deflating again wastes
