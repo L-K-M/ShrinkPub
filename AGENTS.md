@@ -6,9 +6,10 @@ the architecture shifts).
 
 ## Product Direction
 
-ShrinkPub makes EPUB files smaller. Drop `.epub` files onto the window (or pick
-them with the file dialog) and each gets a `Book (shrunk).epub` sibling next to
-the original. Books start at the default quality tier (set in the Settings
+ShrinkPub makes EPUB files smaller. Drop `.epub` files (or a folder of them)
+onto the window, or use the Choose/Add Files and Folder buttons, and each book
+gets a `Book (shrunk).epub` sibling next to the original. Folder rows show a
+folder icon. Books start at the default quality tier (set in the Settings
 panel); every row has its own quality selector, and changing it shrinks that
 book again at the new tier. The tool is deliberately boring and safe:
 
@@ -75,8 +76,13 @@ one file failed, `2` bad arguments (clap).
 ## Desktop App Contract (`src-tauri` + `src`)
 
 Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
-- `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — name/size/is_dir/is_epub
-  for dropped or picked paths.
+- `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — async on a blocking
+  thread; name/size/is_dir/is_epub for dropped or picked paths. A folder expands
+  recursively to the EPUB files inside it (depth 32, 1,000,000 entries, 50,000
+  books; hidden entries, `__MACOSX`, symlinks and ShrinkPub's own
+  `(shrunk)`/`(shrunk N)` outputs are skipped). A folder with no usable books
+  comes back as a folder row with a `notice` (unpacked `.epub` folder, only
+  previous shrunk outputs, or truncated walk).
 - `shrink_epub_file(job_id, path, quality) -> ShrinkOutcome` — runs the engine
   on a blocking thread; several jobs may run concurrently.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.
@@ -120,7 +126,7 @@ involved are designed to be copied between sibling apps unchanged.
   originals, OCF-compliant output, keep-if-smaller, collision naming, tier
   ordering, downscaling, EPUB rejection, progress coverage.
 - Unit tests live inline (`#[cfg(test)] mod tests`) in `quality.rs`,
-  `image_codec.rs`, `updates.rs`, and the CLI.
+  `image_codec.rs`, `updates.rs`, `commands.rs` (folder inspection), and the CLI.
 - Everything runs with one `cargo test --workspace` (frontend must be built
   once first — `npx vite build` — because `tauri::generate_context!` embeds
   `build/`).

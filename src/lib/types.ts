@@ -8,12 +8,15 @@ export interface SystemColors {
   highlight_text_color: string | null;
 }
 
+export type FolderNotice = 'unpacked_epub' | 'only_shrunk' | 'truncated';
+
 export interface PathInfo {
   path: string;
   name: string;
   size_bytes: number;
   is_dir: boolean;
   is_epub: boolean;
+  notice: FolderNotice | null;
 }
 
 export interface ShrinkProgress {
@@ -52,6 +55,8 @@ export interface ShrinkJob {
   quality: QualityTier;
   /** False for rejected drops (folders, non-EPUBs) — no quality dropdown. */
   shrinkable: boolean;
+  /** True for a row that stands for a folder rather than a book file. */
+  isFolder: boolean;
   status: 'working' | 'done' | 'error';
   progress: ShrinkProgress | null;
   outcome: ShrinkOutcome | null;

@@ -13,14 +13,27 @@ pub struct SystemColors {
     pub highlight_text_color: Option<String>,
 }
 
+/// Why a folder row is shown instead of (or after) its books.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderNotice {
+    /// A directory whose name ends in `.epub` (Apple Books unpacked book).
+    UnpackedEpub,
+    /// The folder only holds copies ShrinkPub wrote earlier.
+    OnlyShrunk,
+    /// The folder walk hit its entry, depth or book limit.
+    Truncated,
+}
+
 /// What the UI needs to show for a dropped/picked path before shrinking it.
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct PathInfo {
     pub path: String,
     pub name: String,
     pub size_bytes: u64,
     pub is_dir: bool,
     pub is_epub: bool,
+    pub notice: Option<FolderNotice>,
 }
 
 /// Per-entry progress of a running shrink job, keyed by the frontend's job id.
