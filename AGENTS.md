@@ -58,6 +58,7 @@ write error the partial file is deleted instead.
 ## Core API (`shrinkpub-core`)
 
 - `shrink_epub(input: &Path, quality: Quality, progress: impl FnMut(Progress)) -> Result<ShrinkReport, ShrinkError>`
+- `CancelToken` + `shrink_epub_cancellable(input, quality, cancel: &CancelToken, progress)` — shared stop flag checked between entries; a cancelled run deletes its `.part` and returns `ShrinkError::Cancelled`.
 - `Quality` — 7 tiers (`veryhigh` … `atrocious`), each mapping to a JPEG
   quality, an imagequant (min, max) range, and an optional max width
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.
@@ -79,6 +80,8 @@ Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
   for dropped or picked paths.
 - `shrink_epub_file(job_id, path, quality) -> ShrinkOutcome` — runs the engine
   on a blocking thread; several jobs may run concurrently.
+- `cancel_shrink_job(job_id) -> bool` — asks a running job to stop; the engine
+  leaves no output or `.part` behind and the row shows Cancelled.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.
 - `updates::check_self_update` / `updates::open_release_url` — the family's
   drop-in GitHub release notice (see below).

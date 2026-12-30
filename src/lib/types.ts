@@ -52,7 +52,9 @@ export interface ShrinkJob {
   quality: QualityTier;
   /** False for rejected drops (folders, non-EPUBs) — no quality dropdown. */
   shrinkable: boolean;
-  status: 'working' | 'done' | 'error';
+  status: 'working' | 'done' | 'cancelled' | 'error';
+  /** True after Cancel was clicked, until the job stops or finishes. */
+  cancelRequested: boolean;
   progress: ShrinkProgress | null;
   outcome: ShrinkOutcome | null;
   error: string | null;

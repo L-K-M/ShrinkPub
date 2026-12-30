@@ -27,6 +27,8 @@ pub use quality::Quality;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
@@ -44,6 +46,29 @@ pub struct Progress<'a> {
     pub index: usize,
     pub total: usize,
     pub entry_name: &'a str,
+}
+
+/// A shared stop flag for an in-progress shrink. The window (or another
+/// caller) can keep a clone and call [`CancelToken::cancel`] while the engine
+/// works on a blocking thread; the engine notices between entries and leaves
+/// no output behind.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
 }
 
 /// What a completed shrink did.
@@ -69,6 +94,8 @@ pub enum ShrinkError {
     },
     #[error("{} is not an EPUB: {reason}", path.display())]
     NotAnEpub { path: PathBuf, reason: String },
+    #[error("shrinking {} was cancelled", path.display())]
+    Cancelled { path: PathBuf },
     #[error("cannot create output file {}: {source}", path.display())]
     CreateOutput {
         path: PathBuf,
@@ -96,6 +123,27 @@ pub fn has_epub_extension(path: &Path) -> bool {
 pub fn shrink_epub(
     input: &Path,
     quality: Quality,
+    progress: impl FnMut(Progress<'_>),
+) -> Result<ShrinkReport, ShrinkError> {
+    shrink_epub_with_cancel(input, quality, None, progress)
+}
+
+/// Like [`shrink_epub`], with a shared [`CancelToken`] checked between
+/// entries. A cancelled run deletes its `.part` file and returns
+/// [`ShrinkError::Cancelled`].
+pub fn shrink_epub_cancellable(
+    input: &Path,
+    quality: Quality,
+    cancel: &CancelToken,
+    progress: impl FnMut(Progress<'_>),
+) -> Result<ShrinkReport, ShrinkError> {
+    shrink_epub_with_cancel(input, quality, Some(cancel), progress)
+}
+
+fn shrink_epub_with_cancel(
+    input: &Path,
+    quality: Quality,
+    cancel: Option<&CancelToken>,
     mut progress: impl FnMut(Progress<'_>),
 ) -> Result<ShrinkReport, ShrinkError> {
     let read_err = |source| ShrinkError::Read {
@@ -103,6 +151,11 @@ pub fn shrink_epub(
         source,
     };
 
+    if is_cancelled(cancel) {
+        return Err(ShrinkError::Cancelled {
+            path: input.to_path_buf(),
+        });
+    }
     let input_bytes = fs::metadata(input).map_err(read_err)?.len();
     let file = File::open(input).map_err(read_err)?;
     let mut archive =
@@ -114,17 +167,33 @@ pub fn shrink_epub(
             },
         })?;
     validate_epub(&mut archive, input)?;
+    if is_cancelled(cancel) {
+        return Err(ShrinkError::Cancelled {
+            path: input.to_path_buf(),
+        });
+    }
 
     let output = create_output(input)?;
-    let result =
-        write_shrunk(&mut archive, output.part_file, quality, &mut progress).map_err(|source| {
-            // Never leave a half-written book behind.
-            let _ = fs::remove_file(&output.part_path);
-            ShrinkError::Write {
+    let result = write_shrunk(
+        &mut archive,
+        output.part_file,
+        quality,
+        cancel,
+        &mut progress,
+    )
+    .map_err(|source| {
+        // Never leave a half-written book behind.
+        let _ = fs::remove_file(&output.part_path);
+        match source {
+            WriteError::Zip(source) => ShrinkError::Write {
                 path: output.part_path.clone(),
                 source,
-            }
-        })?;
+            },
+            WriteError::Cancelled => ShrinkError::Cancelled {
+                path: input.to_path_buf(),
+            },
+        }
+    })?;
 
     // Everything streamed into the `.part` sibling; the final name comes into
     // existence only now, complete.
@@ -151,6 +220,10 @@ pub fn shrink_epub(
         images_kept: result.images_kept,
         entries_total: archive.len(),
     })
+}
+
+fn is_cancelled(cancel: Option<&CancelToken>) -> bool {
+    cancel.is_some_and(CancelToken::is_cancelled)
 }
 
 /// An EPUB must either declare the OCF mimetype or at least carry the OCF
@@ -235,12 +308,30 @@ struct WriteOutcome {
     images_kept: usize,
 }
 
+enum WriteError {
+    Zip(ZipError),
+    Cancelled,
+}
+
+impl From<ZipError> for WriteError {
+    fn from(error: ZipError) -> Self {
+        Self::Zip(error)
+    }
+}
+
+impl From<std::io::Error> for WriteError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Zip(error.into())
+    }
+}
+
 fn write_shrunk<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     out_file: File,
     quality: Quality,
+    cancel: Option<&CancelToken>,
     progress: &mut impl FnMut(Progress<'_>),
-) -> Result<WriteOutcome, ZipError> {
+) -> Result<WriteOutcome, WriteError> {
     let mut writer = ZipWriter::new(BufWriter::new(out_file));
     let mut outcome = WriteOutcome {
         images_recompressed: 0,
@@ -256,6 +347,9 @@ fn write_shrunk<R: Read + std::io::Seek>(
 
     let total = archive.len();
     for index in 0..total {
+        if is_cancelled(cancel) {
+            return Err(WriteError::Cancelled);
+        }
         let (name, is_image_file) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
@@ -267,6 +361,9 @@ fn write_shrunk<R: Read + std::io::Seek>(
             total,
             entry_name: &name,
         });
+        if is_cancelled(cancel) {
+            return Err(WriteError::Cancelled);
+        }
 
         if name == "mimetype" {
             continue; // already written, canonically
@@ -311,6 +408,9 @@ fn write_shrunk<R: Read + std::io::Seek>(
         }
     }
 
+    if is_cancelled(cancel) {
+        return Err(WriteError::Cancelled);
+    }
     writer.finish()?.flush()?;
     Ok(outcome)
 }

@@ -452,3 +452,51 @@ fn epub_extension_helper() {
     assert!(!has_epub_extension(Path::new("archive.zip")));
     assert!(!has_epub_extension(Path::new("epub")));
 }
+
+#[test]
+fn cancelling_mid_book_leaves_no_output_behind() {
+    use shrinkpub_core::{shrink_epub_cancellable, CancelToken};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let before = dir_entries(dir.path());
+    let input_before = fs::read(&input).unwrap();
+    let token = CancelToken::new();
+    let mut calls = 0;
+
+    match shrink_epub_cancellable(&input, Quality::Medium, &token, |progress| {
+        calls += 1;
+        if progress.index == 0 {
+            token.cancel();
+        }
+    }) {
+        Err(ShrinkError::Cancelled { .. }) => {}
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+
+    assert_eq!(dir_entries(dir.path()), before, "no output or .part left");
+    assert_eq!(fs::read(&input).unwrap(), input_before);
+    assert!(
+        calls <= 1,
+        "cancel should stop before processing further entries"
+    );
+}
+
+#[test]
+fn cancelling_before_start_creates_nothing() {
+    use shrinkpub_core::{shrink_epub_cancellable, CancelToken};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let before = dir_entries(dir.path());
+    let token = CancelToken::new();
+    token.cancel();
+    let mut calls = 0;
+
+    match shrink_epub_cancellable(&input, Quality::Medium, &token, |_| calls += 1) {
+        Err(ShrinkError::Cancelled { .. }) => {}
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+    assert_eq!(dir_entries(dir.path()), before);
+    assert_eq!(calls, 0);
+}

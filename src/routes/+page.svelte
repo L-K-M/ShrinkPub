@@ -146,6 +146,7 @@
         quality: defaultQuality,
         shrinkable: !info.is_dir && info.is_epub,
         status: 'working',
+        cancelRequested: false,
         progress: null,
         outcome: null,
         error: null
@@ -173,12 +174,32 @@
       const outcome = await TauriService.shrinkEpubFile(job.id, job.path, job.quality);
       job.outcome = outcome;
       job.status = 'done';
+      job.cancelRequested = false;
     } catch (error) {
-      job.error = error instanceof Error ? error.message : String(error);
-      job.status = 'error';
-      notifications.add(`${job.name}: ${job.error}`, 'error');
+      if (job.cancelRequested) {
+        job.status = 'cancelled';
+        job.error = null;
+      } else {
+        job.error = error instanceof Error ? error.message : String(error);
+        job.status = 'error';
+        notifications.add(`${job.name}: ${job.error}`, 'error');
+      }
     } finally {
       job.progress = null;
+    }
+  }
+
+  async function cancelJob(job: ShrinkJob) {
+    if (!job.shrinkable || job.status !== 'working' || job.cancelRequested) return;
+    job.cancelRequested = true;
+    try {
+      const found = await TauriService.cancelShrinkJob(job.id);
+      if (!found && job.status === 'working') {
+        job.cancelRequested = false;
+      }
+    } catch (error) {
+      job.cancelRequested = false;
+      notifications.add(error instanceof Error ? error.message : String(error), 'error');
     }
   }
 
@@ -188,6 +209,7 @@
   function reshrink(job: ShrinkJob) {
     if (!job.shrinkable || job.status === 'working') return;
     job.status = 'working';
+    job.cancelRequested = false;
     job.outcome = null;
     job.error = null;
     job.progress = null;
@@ -217,6 +239,9 @@
       const sizes = `${formatBytes(job.outcome.input_bytes)} → ${formatBytes(job.outcome.output_bytes)}`;
       const images = `${job.outcome.images_recompressed} images recompressed`;
       return saving ? `${sizes} · saved ${saving} · ${images}` : `${sizes} · nothing saved · ${images}`;
+    }
+    if (job.status === 'cancelled') {
+      return 'Cancelled';
     }
     if (job.status === 'error' && job.error) {
       return job.error;
@@ -280,7 +305,9 @@
                       indeterminate={!job.progress}
                       ariaLabel={`Shrinking ${job.name}`}
                     />
-                    <span class="meta">{job.progress ? job.progress.entry_name : 'Starting…'}</span>
+                    <span class="meta">
+                      {job.cancelRequested ? 'Stopping…' : job.progress ? job.progress.entry_name : 'Starting…'}
+                    </span>
                   </span>
                 {:else}
                   <span class="meta" class:error-text={job.status === 'error'}>{jobDetail(job)}</span>
@@ -297,6 +324,14 @@
                       onchange={() => reshrink(job)}
                     />
                   </span>
+                {/if}
+                {#if job.status === 'working'}
+                  <Button
+                    onclick={() => cancelJob(job)}
+                    disabled={job.cancelRequested}
+                  >
+                    {job.cancelRequested ? 'Stopping…' : 'Cancel'}
+                  </Button>
                 {/if}
                 {#if job.status === 'done'}
                   <Button onclick={() => revealOutput(job)}>Show</Button>

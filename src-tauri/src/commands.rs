@@ -4,10 +4,12 @@
 //! crate on a blocking thread, stream progress back as events, and stringify
 //! errors at the boundary (`Result<T, String>`), matching the sibling apps.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use shrinkpub_core::{has_epub_extension, shrink_epub, Quality};
+use shrinkpub_core::{has_epub_extension, shrink_epub_cancellable, CancelToken, Quality};
 use tauri::Emitter;
 
 use crate::models::{PathInfo, ShrinkOutcome, ShrinkProgress, SystemColors};
@@ -19,6 +21,12 @@ pub const SHRINK_PROGRESS_EVENT: &str = "shrinkpub://shrink-progress";
 /// Entry-level progress can fire thousands of times per second on image-heavy
 /// books; the UI only needs a smooth bar, so emissions are rate-limited.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Cancellation flags for running jobs, keyed by the frontend's job id.
+#[derive(Clone, Default)]
+pub struct CancellationState {
+    tokens: Arc<Mutex<HashMap<String, CancelToken>>>,
+}
 
 /// Describe a set of dropped/picked paths so the UI can build its file rows
 /// (name, size, and whether it even looks like an EPUB) in one round-trip.
@@ -50,6 +58,7 @@ pub fn inspect_paths(paths: Vec<String>) -> Vec<PathInfo> {
 #[tauri::command]
 pub async fn shrink_epub_file(
     app: tauri::AppHandle,
+    state: tauri::State<'_, CancellationState>,
     job_id: String,
     path: String,
     quality: String,
@@ -57,10 +66,19 @@ pub async fn shrink_epub_file(
     let tier =
         Quality::from_id(&quality).ok_or_else(|| format!("Unknown quality tier \"{quality}\""))?;
     let input = PathBuf::from(&path);
+    let token = CancelToken::new();
+    {
+        let mut tokens = state
+            .tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokens.insert(job_id.clone(), token.clone());
+    }
+    let tokens = state.tokens.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut last_emit: Option<Instant> = None;
-        let report = shrink_epub(&input, tier, |progress| {
+        let result = shrink_epub_cancellable(&input, tier, &token, |progress| {
             let is_edge = progress.index == 0 || progress.index + 1 == progress.total;
             if is_edge || last_emit.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL) {
                 last_emit = Some(Instant::now());
@@ -76,8 +94,15 @@ pub async fn shrink_epub_file(
                 );
             }
         })
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string());
 
+        let mut tokens = tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokens.remove(&job_id);
+        drop(tokens);
+
+        let report = result?;
         Ok(ShrinkOutcome {
             output_path: report.output_path.to_string_lossy().into_owned(),
             input_bytes: report.input_bytes,
@@ -89,6 +114,26 @@ pub async fn shrink_epub_file(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Ask a running shrink job to stop. Returns false when the job has already
+/// finished (or its id is unknown).
+#[tauri::command]
+pub fn cancel_shrink_job(state: tauri::State<'_, CancellationState>, job_id: String) -> bool {
+    let token = {
+        let tokens = state
+            .tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokens.get(&job_id).cloned()
+    };
+    match token {
+        Some(token) => {
+            token.cancel();
+            true
+        }
+        None => false,
+    }
 }
 
 /// OS accent/highlight colors for system7-ui window theming.

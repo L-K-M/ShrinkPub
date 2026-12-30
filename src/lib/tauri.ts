@@ -25,6 +25,10 @@ export class TauriService {
     return await invoke('shrink_epub_file', { jobId, path, quality });
   }
 
+  static async cancelShrinkJob(jobId: string): Promise<boolean> {
+    return await invoke('cancel_shrink_job', { jobId });
+  }
+
   static async listenShrinkProgress(
     handler: (payload: ShrinkProgress) => void
   ): Promise<UnlistenFn> {
