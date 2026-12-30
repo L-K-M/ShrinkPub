@@ -69,7 +69,7 @@ write error the partial file is deleted instead.
 
 ## CLI Contract (`crates/shrinkpub-cli`)
 
-`shrinkpub [--quality <tier>] [--verbose] [--output-dir DIR] [--dry-run] [--jobs N] [--json] [--quiet] [--skip-existing] [--max-size SIZE] <PATH>...` — shrinks files or recursively discovers `.epub` files inside folders, prints one summary line per book (or JSON Lines with `--json`), and puts results in `--output-dir` when given. `--dry-run` reports sizes without writing, `--skip-existing` avoids adding another numbered copy in a rerun, and `--max-size` tries lower tiers until the output fits (or fails without writing). Exit codes: `0` all succeeded/skipped, `1` at least one file failed, `2` bad arguments (clap).
+`shrinkpub [--quality <tier>] [--verbose] [--output-dir DIR] [--dry-run] [--jobs N] [--json] [--quiet] [--skip-existing] [--max-size SIZE] <PATH>...` — shrinks files or recursively discovers `.epub` files inside folders, prints one summary line per book (or JSON Lines with `--json`), and puts results in `--output-dir` when given (folder arguments keep their relative subfolder structure under that target). `--dry-run` reports sizes without writing, `--skip-existing` avoids adding another numbered copy in a rerun, and `--max-size` tries lower tiers until the output fits (or fails without writing). Exit codes: `0` all succeeded/skipped, `1` at least one file failed, `2` bad arguments (clap).
 
 ## Desktop App Contract (`src-tauri` + `src`)
 

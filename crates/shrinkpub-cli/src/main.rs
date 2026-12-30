@@ -5,9 +5,10 @@
 //! failed, 2 = bad arguments (clap's default).
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use clap::Parser;
@@ -20,7 +21,7 @@ use shrinkpub_core::{
     name = "shrinkpub",
     version,
     about = "Shrink EPUB files by recompressing the images inside them",
-    after_help = "Each input gets a \"<name> (shrunk).epub\" sibling; originals are never touched."
+    after_help = "Each input gets a \"<name> (shrunk).epub\" sibling; with --output-dir, results go there. Originals are never touched."
 )]
 struct Args {
     /// EPUB files or folders to shrink. Folders are searched recursively for .epub files.
@@ -91,9 +92,16 @@ enum Outcome {
     },
 }
 
+struct InputItem {
+    path: PathBuf,
+    /// Folder structure below a folder argument, preserved under --output-dir.
+    relative_parent: PathBuf,
+}
+
 struct Collected {
-    inputs: Vec<PathBuf>,
+    inputs: Vec<InputItem>,
     errors: Vec<(PathBuf, String)>,
+    skipped_shrunk: usize,
 }
 
 fn parse_quality(raw: &str) -> Result<Quality, String> {
@@ -162,12 +170,41 @@ fn main() -> ExitCode {
         }
     }
 
+    match run(args) {
+        Ok(failures) => {
+            if failures > 0 {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: cannot write output: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Args) -> io::Result<usize> {
     let collected = collect_inputs(&args.paths);
     let mut failures = 0;
 
+    if collected.skipped_shrunk > 0 && !args.quiet {
+        let noun = if collected.skipped_shrunk == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        eprintln!(
+            "note: skipped {} already-shrunk {} found in folders",
+            collected.skipped_shrunk, noun
+        );
+    }
+
     for (path, message) in &collected.errors {
         if args.json {
-            println!("{}", error_json(path, message));
+            write_stdout_line(&error_json(path, message))?;
         } else {
             eprintln!("error: {message}");
         }
@@ -177,11 +214,11 @@ fn main() -> ExitCode {
     if collected.inputs.is_empty() && collected.errors.is_empty() {
         let message = "no EPUB files found";
         if args.json {
-            println!("{}", error_json(Path::new(""), message));
+            write_stdout_line(&error_json(Path::new(""), message))?;
         } else {
             eprintln!("error: {message}");
         }
-        return ExitCode::FAILURE;
+        return Ok(failures + 1);
     }
 
     let config = Config {
@@ -196,22 +233,27 @@ fn main() -> ExitCode {
     let multiple = total_inputs > 1;
 
     if args.jobs <= 1 || total_inputs <= 1 {
-        for input in &collected.inputs {
-            if print_outcome(&process_one(input, &config, multiple), &args) {
+        for item in &collected.inputs {
+            if print_outcome(&process_one(item, &config, multiple), &args)? {
                 failures += 1;
             }
         }
     } else {
         let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
         let (sender, receiver) = mpsc::channel();
         let workers = args.jobs.min(total_inputs);
-        std::thread::scope(|scope| {
+        let result: io::Result<()> = std::thread::scope(|scope| {
             for _ in 0..workers {
                 let sender = sender.clone();
                 let inputs = &collected.inputs;
                 let next = &next;
+                let stop = &stop;
                 let config = &config;
                 scope.spawn(move || loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     if index >= inputs.len() {
                         break;
@@ -226,18 +268,27 @@ fn main() -> ExitCode {
             }
             drop(sender);
             for outcome in receiver {
-                if print_outcome(&outcome, &args) {
-                    failures += 1;
+                match print_outcome(&outcome, &args) {
+                    Ok(true) => failures += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        stop.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
                 }
             }
+            Ok(())
         });
+        result?;
     }
 
-    if failures > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+    Ok(failures)
+}
+
+fn write_stdout_line(line: &str) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    writeln!(lock, "{line}")
 }
 
 /// Expand folder arguments into sorted `.epub` files, leaving explicit file
@@ -247,13 +298,14 @@ fn collect_inputs(paths: &[PathBuf]) -> Collected {
     let mut collected = Collected {
         inputs: Vec::new(),
         errors: Vec::new(),
+        skipped_shrunk: 0,
     };
 
     for path in paths {
         match fs::metadata(path) {
             Ok(metadata) if metadata.is_dir() => {
-                let mut stack = vec![path.clone()];
-                while let Some(dir) = stack.pop() {
+                let mut stack = vec![(path.clone(), PathBuf::new())];
+                while let Some((dir, relative_parent)) = stack.pop() {
                     let read_dir = match fs::read_dir(&dir) {
                         Ok(entries) => entries,
                         Err(error) => {
@@ -274,10 +326,19 @@ fn collect_inputs(paths: &[PathBuf]) -> Collected {
                         }
                         let child = entry.path();
                         match entry.file_type() {
-                            Ok(file_type) if file_type.is_dir() => child_dirs.push(child),
+                            Ok(file_type) if file_type.is_dir() => {
+                                child_dirs.push((child, relative_parent.join(&name)))
+                            }
                             Ok(_) => {
-                                if has_epub_extension(&child) && !looks_like_shrunk_output(&child) {
-                                    collected.inputs.push(child);
+                                if has_epub_extension(&child) {
+                                    if looks_like_shrunk_output(&child) {
+                                        collected.skipped_shrunk += 1;
+                                    } else {
+                                        collected.inputs.push(InputItem {
+                                            path: child,
+                                            relative_parent: relative_parent.clone(),
+                                        });
+                                    }
                                 }
                             }
                             Err(error) => collected.errors.push((
@@ -291,7 +352,10 @@ fn collect_inputs(paths: &[PathBuf]) -> Collected {
                     }
                 }
             }
-            Ok(_) => collected.inputs.push(path.clone()),
+            Ok(_) => collected.inputs.push(InputItem {
+                path: path.clone(),
+                relative_parent: PathBuf::new(),
+            }),
             Err(error) => collected.errors.push((
                 path.clone(),
                 format!("cannot read {}: {error}", path.display()),
@@ -302,10 +366,25 @@ fn collect_inputs(paths: &[PathBuf]) -> Collected {
     collected
 }
 
+/// Match only names ShrinkPub writes itself: stem ending in " (shrunk)" or
+/// " (shrunk N)" for a positive number.
 fn looks_like_shrunk_output(path: &Path) -> bool {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.contains(" (shrunk"))
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    if let Some(prefix) = stem.strip_suffix(" (shrunk)") {
+        return !prefix.is_empty();
+    }
+    let Some(rest) = stem.strip_suffix(')') else {
+        return false;
+    };
+    let Some((prefix, number)) = rest.rsplit_once(" (shrunk ") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !number.is_empty()
+        && number.chars().all(|character| character.is_ascii_digit())
+        && !number.starts_with('0')
 }
 
 fn default_output_path(input: &Path, output_dir: Option<&Path>) -> PathBuf {
@@ -318,9 +397,24 @@ fn default_output_path(input: &Path, output_dir: Option<&Path>) -> PathBuf {
     dir.join(format!("{stem} (shrunk).epub"))
 }
 
-fn process_one(input: &Path, config: &Config, multiple: bool) -> Outcome {
+fn process_one(item: &InputItem, config: &Config, multiple: bool) -> Outcome {
+    let input = item.path.as_path();
+    let destination = config
+        .output_dir
+        .as_ref()
+        .map(|root| root.join(&item.relative_parent));
+    if !config.dry_run {
+        if let Some(dir) = &destination {
+            if let Err(error) = fs::create_dir_all(dir) {
+                return Outcome::Error {
+                    input: input.to_path_buf(),
+                    message: format!("cannot create folder {}: {error}", dir.display()),
+                };
+            }
+        }
+    }
     if config.skip_existing {
-        let target = default_output_path(input, config.output_dir.as_deref());
+        let target = default_output_path(input, destination.as_deref());
         if target.exists() {
             return Outcome::Skipped {
                 input: input.to_path_buf(),
@@ -330,7 +424,7 @@ fn process_one(input: &Path, config: &Config, multiple: bool) -> Outcome {
     }
 
     let options = ShrinkOptions {
-        output_dir: config.output_dir.clone(),
+        output_dir: destination.clone(),
         dry_run: config.dry_run,
     };
     let mut progress = |entry: Progress<'_>| {
@@ -365,7 +459,7 @@ fn process_one(input: &Path, config: &Config, multiple: bool) -> Outcome {
         let mut chosen_report = None;
         for quality in Quality::ALL[start..].iter().copied() {
             let probe_options = ShrinkOptions {
-                output_dir: config.output_dir.clone(),
+                output_dir: destination.clone(),
                 dry_run: true,
             };
             match shrink_epub_with_options(input, quality, &probe_options, |_| {}) {
@@ -434,7 +528,7 @@ fn process_one(input: &Path, config: &Config, multiple: bool) -> Outcome {
     }
 }
 
-fn print_outcome(outcome: &Outcome, args: &Args) -> bool {
+fn print_outcome(outcome: &Outcome, args: &Args) -> io::Result<bool> {
     match outcome {
         Outcome::Success {
             input,
@@ -443,7 +537,7 @@ fn print_outcome(outcome: &Outcome, args: &Args) -> bool {
             dry_run,
         } => {
             if args.json {
-                println!("{}", success_json(input, report, *quality, *dry_run));
+                write_stdout_line(&success_json(input, report, *quality, *dry_run))?;
             } else if !args.quiet {
                 let prefix = if *dry_run { "would shrink " } else { "" };
                 let suffix = if *quality != args.quality {
@@ -451,33 +545,33 @@ fn print_outcome(outcome: &Outcome, args: &Args) -> bool {
                 } else {
                     String::new()
                 };
-                println!("{prefix}{}{suffix}", summarize(input, report));
+                write_stdout_line(&format!("{prefix}{}{suffix}", summarize(input, report)))?;
             }
-            false
+            Ok(false)
         }
         Outcome::Skipped { input, output } => {
             if args.json {
-                println!(
+                write_stdout_line(&format!(
                     "{{\"input\":\"{}\",\"output\":\"{}\",\"status\":\"skipped\"}}",
                     json_escape(&input.to_string_lossy()),
                     json_escape(&output.to_string_lossy())
-                );
+                ))?;
             } else if !args.quiet {
-                println!(
+                write_stdout_line(&format!(
                     "{} -> {} (skipped: output already exists)",
                     input.display(),
                     output.display()
-                );
+                ))?;
             }
-            false
+            Ok(false)
         }
         Outcome::Error { input, message } => {
             if args.json {
-                println!("{}", error_json(input, message));
+                write_stdout_line(&error_json(input, message))?;
             } else {
                 eprintln!("error: {message}");
             }
-            true
+            Ok(true)
         }
     }
 }
@@ -629,11 +723,33 @@ mod tests {
         let names: Vec<String> = collected
             .inputs
             .iter()
-            .map(|path| path.strip_prefix(&root).unwrap().display().to_string())
+            .map(|item| item.path.strip_prefix(&root).unwrap().display().to_string())
             .collect();
         assert_eq!(names, vec!["a.epub", "nested/b.EPUB"]);
+        assert_eq!(collected.inputs[0].relative_parent, PathBuf::new());
+        assert_eq!(collected.inputs[1].relative_parent, PathBuf::from("nested"));
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn recognizes_only_its_own_shrunk_suffixes() {
+        assert!(looks_like_shrunk_output(Path::new("Book (shrunk).epub")));
+        assert!(looks_like_shrunk_output(Path::new("Book (shrunk 2).epub")));
+        assert!(looks_like_shrunk_output(Path::new("Book (shrunk 12).epub")));
+        assert!(!looks_like_shrunk_output(Path::new(
+            "Honey (shrunk edition).epub"
+        )));
+        assert!(!looks_like_shrunk_output(Path::new("Book (shrunk 0).epub")));
+        assert!(!looks_like_shrunk_output(Path::new("Book.epub")));
+        assert!(!looks_like_shrunk_output(Path::new(" (shrunk).epub")));
+    }
+
+    #[test]
+    fn help_mentions_output_dir() {
+        use clap::CommandFactory;
+        let help = Args::command().render_help().to_string();
+        assert!(help.contains("with --output-dir"));
     }
 
     #[test]

@@ -56,9 +56,10 @@ cargo run -p shrinkpub-cli -- --quality low Book1.epub Book2.epub
 ```
 
 It also accepts folders (searched recursively for `.epub` files) and has
-options for a library: `--output-dir DIR`, `--dry-run`, `--jobs N`, `--json`,
-`--quiet`, `--skip-existing` and `--max-size 25MB` (tries lower tiers until the
-result fits, or reports that it cannot).
+options for a library: `--output-dir DIR` (preserving each folder's relative
+structure), `--dry-run`, `--jobs N`, `--json`, `--quiet`, `--skip-existing` and
+`--max-size 25MB` (tries lower tiers until the result fits, or reports that it
+cannot).
 
 ## How it shrinks
 

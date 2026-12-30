@@ -3521,6 +3521,8 @@ version = "2.0.0"
 dependencies = [
  "clap",
  "shrinkpub-core",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]
