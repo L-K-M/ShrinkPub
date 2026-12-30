@@ -153,7 +153,7 @@
 
       if (info.is_dir) {
         job.status = 'error';
-        job.error = 'Folders are not supported — drop .epub files.';
+        job.error = 'No EPUB files found in this folder.';
       } else if (!info.is_epub) {
         job.status = 'error';
         job.error = "I'm no EPUB yet!";

@@ -6,9 +6,9 @@ the architecture shifts).
 
 ## Product Direction
 
-ShrinkPub makes EPUB files smaller. Drop `.epub` files onto the window (or pick
-them with the file dialog) and each gets a `Book (shrunk).epub` sibling next to
-the original. Books start at the default quality tier (set in the Settings
+ShrinkPub makes EPUB files smaller. Drop `.epub` files (or a folder of them)
+onto the window (or pick them with the file dialog) and each gets a
+`Book (shrunk).epub` sibling next to the original. Books start at the default quality tier (set in the Settings
 panel); every row has its own quality selector, and changing it shrinks that
 book again at the new tier. The tool is deliberately boring and safe:
 
@@ -76,7 +76,9 @@ one file failed, `2` bad arguments (clap).
 
 Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
 - `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — name/size/is_dir/is_epub
-  for dropped or picked paths.
+  for dropped or picked paths. A folder expands recursively to the EPUB files
+  inside it (bounded depth/entries, hidden entries and symlinks skipped); a
+  folder with no EPUBs comes back as a folder row.
 - `shrink_epub_file(job_id, path, quality) -> ShrinkOutcome` — runs the engine
   on a blocking thread; several jobs may run concurrently.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.
@@ -120,7 +122,7 @@ involved are designed to be copied between sibling apps unchanged.
   originals, OCF-compliant output, keep-if-smaller, collision naming, tier
   ordering, downscaling, EPUB rejection, progress coverage.
 - Unit tests live inline (`#[cfg(test)] mod tests`) in `quality.rs`,
-  `image_codec.rs`, `updates.rs`, and the CLI.
+  `image_codec.rs`, `updates.rs`, `commands.rs` (folder inspection), and the CLI.
 - Everything runs with one `cargo test --workspace` (frontend must be built
   once first — `npx vite build` — because `tauri::generate_context!` embeds
   `build/`).
