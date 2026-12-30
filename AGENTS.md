@@ -51,9 +51,10 @@ claim a collision-free `<stem> (shrunk[ N]).epub` slot (the bytes go to a
 `.part` sibling claimed atomically with `create_new`) → write canonical
 `mimetype` first (stored) → stream every other entry: images
 (`.jpg/.jpeg/.png` by name) are decoded/re-encoded in memory
-(`image_codec.rs`) and used only if smaller, everything else is
-`raw_copy_file`d bit-for-bit → rename the `.part` to the final name → on any
-write error the partial file is deleted instead.
+(`image_codec.rs`) and used only if smaller, other entries are copied
+byte-for-byte (stored text-like entries such as SVG are deflated losslessly)
+→ rename the `.part` to the final name → on any write error the partial file
+is deleted instead.
 
 ## Core API (`shrinkpub-core`)
 

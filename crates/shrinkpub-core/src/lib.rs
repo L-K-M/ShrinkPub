@@ -36,6 +36,21 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 /// attempt, so a pathological entry cannot balloon memory.
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Upper bound for text-like entries that are read so they can be deflated.
+const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Text formats commonly stored uncompressed in EPUBs (SVG, markup, styles).
+/// Only Stored entries are touched; already-deflated content stays as it is.
+fn is_compressible_text_entry(name: &str) -> bool {
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "svg" | "xhtml" | "html" | "htm" | "css" | "xml" | "opf" | "ncx" | "txt" | "js" | "json"
+    )
+}
+
 const EPUB_MIMETYPE: &str = "application/epub+zip";
 
 /// Emitted once per zip entry as it is about to be processed.
@@ -256,11 +271,17 @@ fn write_shrunk<R: Read + std::io::Seek>(
 
     let total = archive.len();
     for index in 0..total {
-        let (name, is_image_file) = {
+        let (name, is_image_file, deflate_text) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
-            let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
-            (name, is_image_file)
+            let is_dir = raw.is_dir();
+            let is_image_file = !is_dir && image_codec::image_kind(&name).is_some();
+            let deflate_text = !is_dir
+                && !is_image_file
+                && raw.compression() == CompressionMethod::Stored
+                && raw.size() <= MAX_TEXT_BYTES
+                && is_compressible_text_entry(&name);
+            (name, is_image_file, deflate_text)
         };
         progress(Progress {
             index,
@@ -272,6 +293,17 @@ fn write_shrunk<R: Read + std::io::Seek>(
             continue; // already written, canonically
         }
         if !is_image_file {
+            if deflate_text {
+                if let Some(text) = read_entry(archive, index) {
+                    writer.start_file(
+                        &*name,
+                        SimpleFileOptions::default()
+                            .compression_method(CompressionMethod::Deflated),
+                    )?;
+                    writer.write_all(&text)?;
+                    continue;
+                }
+            }
             let raw = archive.by_index_raw(index)?;
             writer.raw_copy_file(raw)?;
             continue;

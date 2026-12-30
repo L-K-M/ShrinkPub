@@ -239,6 +239,63 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
     assert_eq!(names.iter().filter(|n| n.as_str() == "mimetype").count(), 1);
 }
 
+fn entry_compression(epub: &Path, entry_name: &str) -> CompressionMethod {
+    let mut archive = ZipArchive::new(fs::File::open(epub).unwrap()).unwrap();
+    let entry = archive.by_name(entry_name).unwrap();
+    entry.compression()
+}
+
+#[test]
+fn stored_text_entries_are_deflated_losslessly() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("Svg.epub");
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="{}"/></svg>"#,
+        "M0 0L100 100 ".repeat(400)
+    );
+    let notes = "A plain text file stored without compression. ".repeat(100);
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/formula.svg",
+                data: svg.as_bytes().to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/notes.txt",
+                data: notes.as_bytes().to_vec(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+
+    assert!(report.output_bytes < report.input_bytes);
+    assert_eq!(
+        entry_bytes(&report.output_path, "OEBPS/formula.svg"),
+        svg.as_bytes()
+    );
+    assert_eq!(
+        entry_bytes(&report.output_path, "OEBPS/notes.txt"),
+        notes.as_bytes()
+    );
+    assert_eq!(
+        entry_compression(&report.output_path, "OEBPS/formula.svg"),
+        CompressionMethod::Deflated
+    );
+    assert_eq!(
+        entry_compression(&report.output_path, "OEBPS/notes.txt"),
+        CompressionMethod::Deflated
+    );
+}
+
 #[test]
 fn images_that_would_grow_are_kept_byte_identical() {
     let dir = tempfile::tempdir().unwrap();
