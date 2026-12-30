@@ -28,8 +28,6 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -42,7 +40,16 @@ const EPUB_MIMETYPE: &str = "application/epub+zip";
 
 /// Compressible text entries larger than this are left in their original
 /// packing instead of being decompressed into memory for a deflate retry.
-const MAX_TEXT_REWRITE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TEXT_REWRITE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Only larger text entries get the extra level-9 attempt; for small files the
+/// default deflate level is usually as good or better and the retry is not
+/// worth its time.
+const MIN_LEVEL9_BYTES: usize = 64 * 1024;
+
+/// How many large already-deflated text entries to probe with level 9 before
+/// stopping when the smaller stream does not improve enough to pay for it.
+const LEVEL9_PROBE_ENTRIES: usize = 4;
 
 /// Entry extensions that are normally plain text and can benefit from a
 /// higher deflate level. Images, fonts, audio and video are not listed.
@@ -274,8 +281,20 @@ fn write_shrunk<R: Read + std::io::Seek>(
     writer.write_all(EPUB_MIMETYPE.as_bytes())?;
 
     let total = archive.len();
+    let mut level9_probe_seen = 0usize;
+    let mut level9_probe_source = 0u64;
+    let mut level9_probe_saved = 0u64;
+    let mut level9_worth_retrying = true;
     for index in 0..total {
-        let (name, is_image_file, is_text_file, source_date, source_mode) = {
+        let (
+            name,
+            is_image_file,
+            is_text_file,
+            source_method,
+            source_compressed,
+            source_date,
+            source_mode,
+        ) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
             let is_dir = raw.is_dir();
@@ -285,6 +304,8 @@ fn write_shrunk<R: Read + std::io::Seek>(
                 name,
                 is_image_file,
                 is_text_file,
+                raw.compression(),
+                raw.compressed_size(),
                 raw.last_modified(),
                 raw.unix_mode(),
             )
@@ -299,21 +320,46 @@ fn write_shrunk<R: Read + std::io::Seek>(
             continue; // already written, canonically
         }
         if !is_image_file {
+            let already_deflated = source_method == CompressionMethod::Deflated;
             if is_text_file {
-                let source_compressed = archive.by_index_raw(index)?.compressed_size();
                 if let Some(original) = read_entry_limited(archive, index, MAX_TEXT_REWRITE_BYTES) {
-                    if let Some(compressed) = deflate_best(&original) {
-                        if (compressed.len() as u64) < source_compressed {
-                            let options = entry_options(
-                                CompressionMethod::Deflated,
-                                Some(9),
-                                source_date,
-                                source_mode,
-                            );
-                            writer.start_file(&*name, options)?;
-                            writer.write_all(&original)?;
-                            continue;
+                    let mut chosen =
+                        compress_text(&name, &original, None, source_date, source_mode);
+                    let default_size = chosen.as_ref().map(|candidate| candidate.compressed_size);
+                    let try_level9 = original.len() >= MIN_LEVEL9_BYTES
+                        && (!already_deflated || level9_worth_retrying);
+                    if try_level9 {
+                        if let Some(alt) =
+                            compress_text(&name, &original, Some(9), source_date, source_mode)
+                        {
+                            let best_before = default_size.unwrap_or(source_compressed);
+                            let gain = best_before.saturating_sub(alt.compressed_size);
+                            if already_deflated {
+                                level9_probe_seen += 1;
+                                level9_probe_source =
+                                    level9_probe_source.saturating_add(source_compressed);
+                                level9_probe_saved = level9_probe_saved.saturating_add(gain);
+                                if level9_probe_seen >= LEVEL9_PROBE_ENTRIES
+                                    && level9_probe_saved.saturating_mul(200) < level9_probe_source
+                                {
+                                    level9_worth_retrying = false;
+                                }
+                            }
+                            if chosen.as_ref().is_none_or(|candidate| {
+                                alt.compressed_size < candidate.compressed_size
+                            }) {
+                                chosen = Some(alt);
+                            }
                         }
+                    }
+                    if let Some(best) =
+                        chosen.filter(|candidate| candidate.compressed_size < source_compressed)
+                    {
+                        let mut small_archive =
+                            ZipArchive::new(std::io::Cursor::new(best.archive.as_slice()))?;
+                        let raw = small_archive.by_index_raw(0)?;
+                        writer.raw_copy_file(raw)?;
+                        continue;
                     }
                 }
             }
@@ -391,10 +437,36 @@ fn read_entry_limited<R: Read + std::io::Seek>(
     Some(buf)
 }
 
-fn deflate_best(data: &[u8]) -> Option<Vec<u8>> {
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
-    encoder.write_all(data).ok()?;
-    encoder.finish().ok()
+struct TextCandidate {
+    archive: Vec<u8>,
+    compressed_size: u64,
+}
+
+/// Compress one text payload into a tiny single-entry in-memory zip so its
+/// finished compressed stream can later be handed to the real writer with
+/// `raw_copy_file` instead of being compressed twice.
+fn compress_text(
+    name: &str,
+    data: &[u8],
+    level: Option<i64>,
+    last_modified: Option<zip::DateTime>,
+    unix_mode: Option<u32>,
+) -> Option<TextCandidate> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let options = entry_options(CompressionMethod::Deflated, level, last_modified, unix_mode);
+        zip.start_file(name, options).ok()?;
+        zip.write_all(data).ok()?;
+        zip.finish().ok()?;
+    }
+    let archive = cursor.into_inner();
+    let mut reader = ZipArchive::new(std::io::Cursor::new(archive.as_slice())).ok()?;
+    let compressed_size = reader.by_index_raw(0).ok()?.compressed_size();
+    Some(TextCandidate {
+        archive,
+        compressed_size,
+    })
 }
 
 fn entry_options(

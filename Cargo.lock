@@ -3527,7 +3527,6 @@ dependencies = [
 name = "shrinkpub-core"
 version = "2.0.0"
 dependencies = [
- "flate2",
  "image",
  "imagequant",
  "lodepng",

@@ -52,11 +52,13 @@ claim a collision-free `<stem> (shrunk[ N]).epub` slot (the bytes go to a
 `mimetype` first (stored) → stream every other entry: images
 (`.jpg/.jpeg/.png` by name) are decoded/re-encoded in memory
 (`image_codec.rs`) and used only if smaller; compressible text entries
-(`xhtml/html/xml/opf/ncx/css/svg/txt/js/json`) are deflated at level 9 and
-used only if the compressed payload is smaller; everything else is
-`raw_copy_file`d bit-for-bit; rewritten entries keep their source dates and
-permissions → rename the `.part` to the final name → on any write error the
-partial file is deleted instead.
+(`xhtml/html/xml/opf/ncx/css/svg/txt/js/json`, up to 64 MiB) are compressed at
+the default deflate level and, for large entries (64 KiB+), also at level 9,
+keeping only a stream smaller than the original compressed payload (already
+deflated books stop the level-9 probe when the first probes do not improve
+enough); everything else is `raw_copy_file`d bit-for-bit; rewritten entries
+keep their source dates and permissions → rename the `.part` to the final name
+→ on any write error the partial file is deleted instead.
 
 ## Core API (`shrinkpub-core`)
 

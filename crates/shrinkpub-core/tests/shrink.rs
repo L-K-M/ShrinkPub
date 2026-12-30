@@ -557,3 +557,33 @@ fn recompressed_entries_keep_source_dates_and_permissions() {
     assert_eq!(entry.last_modified(), Some(date));
     assert_eq!(entry.unix_mode().map(|mode| mode & 0o777), Some(0o640));
 }
+
+#[test]
+fn large_single_text_entry_above_eight_mib_is_repacked() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("BigText.epub");
+    let text = "A large book stored in one file. ".repeat(300_000); // ~9.3 MiB
+    assert!(text.len() > 8 * 1024 * 1024);
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/book.xhtml",
+                data: text.clone().into_bytes(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+    assert!(report.output_bytes < report.input_bytes);
+    assert_eq!(
+        entry_bytes(&report.output_path, "OEBPS/book.xhtml"),
+        text.as_bytes()
+    );
+}
