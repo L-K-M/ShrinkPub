@@ -6,10 +6,13 @@
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 
 use crate::Quality;
+
+/// Refuse pictures whose decoded pixels alone would need hundreds of megabytes.
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
 /// Image payloads we know how to recompress, detected from the entry name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,13 +47,23 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
         return None;
     }
 
-    // A malformed dimension header must not be able to OOM the app.
+    // A malformed dimension header must not be able to OOM the app: reject
+    // oversized dimensions and pixel counts before allocating the full image,
+    // and keep the decoder's own allocation budget bounded.
     let mut limits = Limits::default();
     limits.max_image_width = Some(30_000);
     limits.max_image_height = Some(30_000);
-    reader.limits(limits);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits.clone());
 
-    let mut img = reader.decode().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let mut img = DynamicImage::from_decoder(decoder).ok()?;
     if let Some(max_width) = quality.max_width() {
         if img.width() > max_width {
             img = img.resize(max_width, u32::MAX, FilterType::Lanczos3);
@@ -146,5 +159,26 @@ mod tests {
     fn garbage_is_left_alone() {
         assert!(recompress(ImageKind::Jpeg, b"not an image", Quality::Medium).is_none());
         assert!(recompress(ImageKind::Png, &[], Quality::Medium).is_none());
+    }
+
+    #[test]
+    fn oversized_pixel_counts_are_rejected_before_decoding() {
+        let rgb = image::RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([(x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8])
+        });
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&rgb)
+            .unwrap();
+        let sof = jpeg
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xC0])
+            .expect("baseline SOF marker");
+        // 10,000 x 10,000 = 100 megapixels, above the 64 MP ceiling but inside
+        // the old width/height-only limits.
+        jpeg[sof + 5..sof + 7].copy_from_slice(&10_000u16.to_be_bytes());
+        jpeg[sof + 7..sof + 9].copy_from_slice(&10_000u16.to_be_bytes());
+
+        assert!(recompress(ImageKind::Jpeg, &jpeg, Quality::Medium).is_none());
     }
 }

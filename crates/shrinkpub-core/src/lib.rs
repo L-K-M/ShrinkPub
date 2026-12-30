@@ -323,7 +323,13 @@ fn read_entry<R: Read + std::io::Seek>(
     if entry.size() > MAX_IMAGE_BYTES {
         return None;
     }
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf).ok()?;
+    // The declared size is untrusted: do not reserve it up front, and stop
+    // reading at the hard cap even if the header understated the payload.
+    let mut buf = Vec::with_capacity((entry.size() as usize).min(1024 * 1024));
+    let mut limited = (&mut entry).take(MAX_IMAGE_BYTES + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_IMAGE_BYTES {
+        return None;
+    }
     Some(buf)
 }
