@@ -47,30 +47,40 @@ pub fn inspect_paths(paths: Vec<String>) -> Vec<PathInfo> {
         .collect()
 }
 
-/// Cancellation flags for jobs currently running in the engine, keyed by the
-/// frontend's job id. Removing a row or pressing Stop sets a flag so the
-/// blocking worker stops between entries and cleans up its `.part` file.
+/// Cancellation flags for runs currently in the engine, keyed by the run id
+/// the frontend gives each start (a row can stop and start again while its
+/// previous run is still unwinding). Removing a row or pressing Stop sets a
+/// flag so the blocking worker stops between entries and cleans up its `.part`
+/// file.
 #[derive(Default)]
 pub struct JobRegistry {
     jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl JobRegistry {
-    fn register(&self, job_id: &str) -> Arc<AtomicBool> {
+    fn register(&self, run_id: &str) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         self.jobs
             .lock()
             .unwrap()
-            .insert(job_id.to_string(), flag.clone());
+            .insert(run_id.to_string(), flag.clone());
         flag
     }
 
-    fn unregister(&self, job_id: &str) {
-        self.jobs.lock().unwrap().remove(job_id);
+    /// Only remove the entry if it still belongs to this run's flag, so an
+    /// older run finishing can never unregister a newer run.
+    fn unregister(&self, run_id: &str, flag: &Arc<AtomicBool>) {
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs
+            .get(run_id)
+            .is_some_and(|current| Arc::ptr_eq(current, flag))
+        {
+            jobs.remove(run_id);
+        }
     }
 
-    fn cancel(&self, job_id: &str) -> bool {
-        match self.jobs.lock().unwrap().get(job_id) {
+    fn cancel(&self, run_id: &str) -> bool {
+        match self.jobs.lock().unwrap().get(run_id) {
             Some(flag) => {
                 flag.store(true, Ordering::SeqCst);
                 true
@@ -103,6 +113,7 @@ pub async fn shrink_epub_file(
     let input = PathBuf::from(&path);
     let cancel = state.register(&job_id);
     let worker_job_id = job_id.clone();
+    let worker_cancel = cancel.clone();
 
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let mut last_emit: Option<Instant> = None;
@@ -125,7 +136,7 @@ pub async fn shrink_epub_file(
                     );
                 }
             },
-            &cancel,
+            &worker_cancel,
         )
         .map_err(|error| error.to_string())?;
 
@@ -140,7 +151,7 @@ pub async fn shrink_epub_file(
     })
     .await;
 
-    state.unregister(&job_id);
+    state.unregister(&job_id, &cancel);
     joined.map_err(|error| error.to_string())?
 }
 
@@ -148,4 +159,25 @@ pub async fn shrink_epub_file(
 #[tauri::command]
 pub fn get_system_colors() -> SystemColors {
     crate::system_colors::get_system_colors()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_run_cannot_unregister_a_newer_flag_for_the_same_id() {
+        let registry = JobRegistry::default();
+        let first = registry.register("run-1");
+        let second = registry.register("run-1");
+
+        registry.unregister("run-1", &first);
+        assert!(
+            registry.cancel("run-1"),
+            "the newer flag must still be cancellable"
+        );
+
+        registry.unregister("run-1", &second);
+        assert!(!registry.cancel("run-1"));
+    }
 }

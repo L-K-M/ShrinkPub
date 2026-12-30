@@ -32,8 +32,9 @@
   ];
   const QUALITY_STORAGE_KEY = 'shrinkpub.quality';
   // Large drops wait in a short queue instead of starting one blocking job per
-  // book at once; two books keep the CPU busy without starving the window.
-  const MAX_CONCURRENT_JOBS = 2;
+  // book at once. This is the single place to change how many books shrink at
+  // a time (the engine may also use several cores inside one book).
+  const MAX_CONCURRENT_BOOKS = 2;
 
   const appWindow = getCurrentWindow();
   const windowManager = new WindowManager();
@@ -69,8 +70,10 @@
     });
 
     const unlistenProgress = TauriService.listenShrinkProgress((progress) => {
-      const job = jobs.find((candidate) => candidate.id === progress.job_id);
-      if (job && job.status === 'working') {
+      const job = jobs.find(
+        (candidate) => candidate.runId === progress.job_id && candidate.status === 'working'
+      );
+      if (job) {
         job.progress = progress;
       }
     });
@@ -151,6 +154,7 @@
 
       const job: ShrinkJob = {
         id: crypto.randomUUID(),
+        runId: null,
         path: info.path,
         name: info.name,
         sizeBytes: info.size_bytes,
@@ -176,37 +180,40 @@
     if (queuedAny) startQueued();
   }
 
-  /** Start waiting rows while fewer than MAX_CONCURRENT_JOBS are running. */
+  /** Start waiting rows while fewer than MAX_CONCURRENT_BOOKS are running. */
   function startQueued() {
-    while (jobs.filter((job) => job.status === 'working').length < MAX_CONCURRENT_JOBS) {
+    while (jobs.filter((job) => job.status === 'working').length < MAX_CONCURRENT_BOOKS) {
       const next = jobs.find((job) => job.status === 'queued');
       if (!next) return;
+      const runId = crypto.randomUUID();
       next.status = 'working';
-      void runJob(next.id);
+      next.runId = runId;
+      void runJob(next.id, runId);
     }
   }
 
-  async function runJob(jobId: string) {
+  async function runJob(jobId: string, runId: string) {
     const job = jobs.find((candidate) => candidate.id === jobId);
     if (!job) return;
     try {
-      const outcome = await TauriService.shrinkEpubFile(job.id, job.path, job.quality);
+      const outcome = await TauriService.shrinkEpubFile(runId, job.path, job.quality);
       const current = jobs.find((candidate) => candidate.id === jobId);
-      if (!current) return;
+      // Ignore a late result from an older run of this row.
+      if (!current || current.runId !== runId) return;
       current.outcome = outcome;
       current.error = null;
       current.status = 'done';
     } catch (error) {
       const current = jobs.find((candidate) => candidate.id === jobId);
-      // The row was removed, or Stop already marked it stopped: a cancelled
-      // engine run must not turn it into an error toast.
-      if (!current || current.status === 'stopped') return;
+      // The row was removed, stopped, or already started a newer run: a
+      // cancelled engine run must not turn it into an error toast.
+      if (!current || current.runId !== runId) return;
       current.error = error instanceof Error ? error.message : String(error);
       current.status = 'error';
       notifications.add(`${current.name}: ${current.error}`, 'error');
     } finally {
       const current = jobs.find((candidate) => candidate.id === jobId);
-      if (current) current.progress = null;
+      if (current && current.runId === runId) current.progress = null;
       startQueued();
     }
   }
@@ -217,6 +224,7 @@
   function reshrink(job: ShrinkJob) {
     if (!job.shrinkable || job.status === 'working' || job.status === 'queued') return;
     job.status = 'queued';
+    job.runId = null;
     job.outcome = null;
     job.error = null;
     job.progress = null;
@@ -226,23 +234,23 @@
   function removeJob(jobId: string) {
     const job = jobs.find((candidate) => candidate.id === jobId);
     if (!job) return;
-    if (job.status === 'working') {
-      void TauriService.cancelShrink(jobId).catch(() => {});
+    if (job.runId) {
+      void TauriService.cancelShrink(job.runId).catch(() => {});
     }
     jobs = jobs.filter((candidate) => candidate.id !== jobId);
   }
 
   function stopAll() {
     for (const job of jobs) {
-      if (job.status === 'working') {
-        void TauriService.cancelShrink(job.id).catch(() => {});
+      if (job.status !== 'working' && job.status !== 'queued') continue;
+      if (job.runId) {
+        void TauriService.cancelShrink(job.runId).catch(() => {});
       }
-      if (job.status === 'working' || job.status === 'queued') {
-        job.status = 'stopped';
-        job.progress = null;
-        job.outcome = null;
-        job.error = null;
-      }
+      job.status = 'stopped';
+      job.runId = null;
+      job.progress = null;
+      job.outcome = null;
+      job.error = null;
     }
   }
 

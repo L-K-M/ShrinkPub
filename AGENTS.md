@@ -82,9 +82,11 @@ Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
   for dropped or picked paths.
 - `shrink_epub_file(job_id, path, quality) -> ShrinkOutcome` — runs the engine
   on a blocking thread; the frontend keeps at most two running and queues the
-  rest. A job registers a cancellation flag in the managed `JobRegistry`.
-- `cancel_shrink(job_id) -> bool` — sets that flag so the engine stops between
-  entries and removes its partial output.
+  rest. Each start gets a fresh run id (`job_id`) so a row can stop and start
+  again while its older run unwinds; the run registers a cancellation flag in
+  the managed `JobRegistry`.
+- `cancel_shrink(job_id) -> bool` — sets that run's flag so the engine stops
+  between entries and removes its partial output.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.
 - `updates::check_self_update` / `updates::open_release_url` — the family's
   drop-in GitHub release notice (see below).
