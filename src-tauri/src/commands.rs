@@ -84,6 +84,7 @@ pub async fn shrink_epub_file(
             output_bytes: report.output_bytes,
             images_recompressed: report.images_recompressed,
             images_kept: report.images_kept,
+            texts_repacked: report.texts_repacked,
             entries_total: report.entries_total,
         })
     })

@@ -38,6 +38,24 @@ const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
 const EPUB_MIMETYPE: &str = "application/epub+zip";
 
+/// Compressible text entries larger than this are left in their original
+/// packing instead of being decompressed into memory for a deflate retry.
+const MAX_TEXT_REWRITE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Entry extensions that are normally plain text and can benefit from being
+/// packed at the default deflate level. Images, fonts, audio and video are not
+/// listed.
+const TEXT_EXTENSIONS: [&str; 11] = [
+    "xhtml", "html", "htm", "xml", "opf", "ncx", "css", "svg", "txt", "js", "json",
+];
+
+fn is_text_entry(entry_name: &str) -> bool {
+    let Some(ext) = entry_name.rsplit('.').next() else {
+        return false;
+    };
+    TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
 /// Emitted once per zip entry as it is about to be processed.
 #[derive(Debug)]
 pub struct Progress<'a> {
@@ -56,6 +74,9 @@ pub struct ShrinkReport {
     pub images_recompressed: usize,
     /// Images kept as-is (re-encoding failed or was not smaller).
     pub images_kept: usize,
+    /// Text entries repacked at the default deflate level because it was
+    /// smaller than their original compressed payload.
+    pub texts_repacked: usize,
     pub entries_total: usize,
 }
 
@@ -149,6 +170,7 @@ pub fn shrink_epub(
         output_bytes,
         images_recompressed: result.images_recompressed,
         images_kept: result.images_kept,
+        texts_repacked: result.texts_repacked,
         entries_total: archive.len(),
     })
 }
@@ -233,6 +255,7 @@ fn create_output(input: &Path) -> Result<OutputSlot, ShrinkError> {
 struct WriteOutcome {
     images_recompressed: usize,
     images_kept: usize,
+    texts_repacked: usize,
 }
 
 fn write_shrunk<R: Read + std::io::Seek>(
@@ -245,6 +268,7 @@ fn write_shrunk<R: Read + std::io::Seek>(
     let mut outcome = WriteOutcome {
         images_recompressed: 0,
         images_kept: 0,
+        texts_repacked: 0,
     };
 
     // OCF 3.3 §3.3: first entry, named "mimetype", stored, no extra field.
@@ -256,11 +280,20 @@ fn write_shrunk<R: Read + std::io::Seek>(
 
     let total = archive.len();
     for index in 0..total {
-        let (name, is_image_file) = {
+        let (name, is_image_file, is_text_file, source_compressed, source_date, source_mode) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
-            let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
-            (name, is_image_file)
+            let is_dir = raw.is_dir();
+            let is_image_file = !is_dir && image_codec::image_kind(&name).is_some();
+            let is_text_file = !is_dir && is_text_entry(&name);
+            (
+                name,
+                is_image_file,
+                is_text_file,
+                raw.compressed_size(),
+                raw.last_modified(),
+                raw.unix_mode(),
+            )
         };
         progress(Progress {
             index,
@@ -272,6 +305,20 @@ fn write_shrunk<R: Read + std::io::Seek>(
             continue; // already written, canonically
         }
         if !is_image_file {
+            if is_text_file {
+                if let Some(original) = read_entry_limited(archive, index, MAX_TEXT_REWRITE_BYTES) {
+                    if let Some(best) = compress_text(&name, &original, source_date, source_mode)
+                        .filter(|candidate| candidate.compressed_size < source_compressed)
+                    {
+                        let mut small_archive =
+                            ZipArchive::new(std::io::Cursor::new(best.archive.as_slice()))?;
+                        let raw = small_archive.by_index_raw(0)?;
+                        writer.raw_copy_file(raw)?;
+                        outcome.texts_repacked += 1;
+                        continue;
+                    }
+                }
+            }
             let raw = archive.by_index_raw(index)?;
             writer.raw_copy_file(raw)?;
             continue;
@@ -288,8 +335,7 @@ fn write_shrunk<R: Read + std::io::Seek>(
                         // CPU for ~0 gain, so store it.
                         writer.start_file(
                             &*name,
-                            SimpleFileOptions::default()
-                                .compression_method(CompressionMethod::Stored),
+                            entry_options(CompressionMethod::Stored, source_date, source_mode),
                         )?;
                         writer.write_all(&recompressed)?;
                         outcome.images_recompressed += 1;
@@ -319,11 +365,71 @@ fn read_entry<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
 ) -> Option<Vec<u8>> {
-    let mut entry = archive.by_index(index).ok()?;
-    if entry.size() > MAX_IMAGE_BYTES {
+    read_entry_limited(archive, index, MAX_IMAGE_BYTES)
+}
+
+fn read_entry_limited<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    let entry = archive.by_index(index).ok()?;
+    if entry.size() > limit {
         return None;
     }
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::new();
+    entry
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > limit {
+        return None;
+    }
     Some(buf)
+}
+
+struct TextCandidate {
+    archive: Vec<u8>,
+    compressed_size: u64,
+}
+
+/// Compress one text payload into a tiny single-entry in-memory zip so its
+/// finished compressed stream can later be handed to the real writer with
+/// `raw_copy_file` instead of being compressed twice.
+fn compress_text(
+    name: &str,
+    data: &[u8],
+    last_modified: Option<zip::DateTime>,
+    unix_mode: Option<u32>,
+) -> Option<TextCandidate> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let options = entry_options(CompressionMethod::Deflated, last_modified, unix_mode);
+        zip.start_file(name, options).ok()?;
+        zip.write_all(data).ok()?;
+        zip.finish().ok()?;
+    }
+    let archive = cursor.into_inner();
+    let mut reader = ZipArchive::new(std::io::Cursor::new(archive.as_slice())).ok()?;
+    let compressed_size = reader.by_index_raw(0).ok()?.compressed_size();
+    Some(TextCandidate {
+        archive,
+        compressed_size,
+    })
+}
+
+fn entry_options(
+    compression: CompressionMethod,
+    last_modified: Option<zip::DateTime>,
+    unix_mode: Option<u32>,
+) -> SimpleFileOptions {
+    let mut options = SimpleFileOptions::default().compression_method(compression);
+    if let Some(last_modified) = last_modified {
+        options = options.last_modified_time(last_modified);
+    }
+    if let Some(unix_mode) = unix_mode {
+        options = options.unix_permissions(unix_mode);
+    }
+    options
 }

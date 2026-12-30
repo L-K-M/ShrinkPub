@@ -51,9 +51,13 @@ claim a collision-free `<stem> (shrunk[ N]).epub` slot (the bytes go to a
 `.part` sibling claimed atomically with `create_new`) → write canonical
 `mimetype` first (stored) → stream every other entry: images
 (`.jpg/.jpeg/.png` by name) are decoded/re-encoded in memory
-(`image_codec.rs`) and used only if smaller, everything else is
-`raw_copy_file`d bit-for-bit → rename the `.part` to the final name → on any
-write error the partial file is deleted instead.
+(`image_codec.rs`) and used only if smaller; compressible text entries
+(`xhtml/html/xml/opf/ncx/css/svg/txt/js/json`, up to 64 MiB) are compressed at
+the default deflate level and kept only if the stream is smaller than the
+original compressed payload (counted as `texts_repacked`); everything else is
+`raw_copy_file`d bit-for-bit; rewritten entries keep their source dates and
+permissions → rename the `.part` to the final name → on any write error the
+partial file is deleted instead.
 
 ## Core API (`shrinkpub-core`)
 
@@ -61,7 +65,7 @@ write error the partial file is deleted instead.
 - `Quality` — 7 tiers (`veryhigh` … `atrocious`), each mapping to a JPEG
   quality, an imagequant (min, max) range, and an optional max width
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.
-- `ShrinkReport { output_path, input_bytes, output_bytes, images_recompressed, images_kept, entries_total }`
+- `ShrinkReport { output_path, input_bytes, output_bytes, images_recompressed, images_kept, texts_repacked, entries_total }`
 - `has_epub_extension(path)` — cheap pre-filter for drag-and-drop.
 - Module map: `lib.rs` (pipeline + errors), `quality.rs` (tiers),
   `image_codec.rs` (JPEG re-encode, PNG quantization via imagequant+lodepng).

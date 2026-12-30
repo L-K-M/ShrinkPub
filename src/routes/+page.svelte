@@ -19,7 +19,7 @@
   import { TauriService } from '#lib/tauri.ts';
   import { WindowManager } from '#lib/windowManager.ts';
   import { notifications } from '#lib/util/notifications.ts';
-  import { formatBytes, formatSaving } from '#lib/util/format.ts';
+  import { formatBytes, formatCount, formatSaving } from '#lib/util/format.ts';
 
   const QUALITY_OPTIONS: { value: QualityTier; label: string }[] = [
     { value: 'veryhigh', label: 'Very High' },
@@ -215,8 +215,16 @@
     if (job.status === 'done' && job.outcome) {
       const saving = formatSaving(job.outcome.input_bytes, job.outcome.output_bytes);
       const sizes = `${formatBytes(job.outcome.input_bytes)} → ${formatBytes(job.outcome.output_bytes)}`;
-      const images = `${job.outcome.images_recompressed} images recompressed`;
-      return saving ? `${sizes} · saved ${saving} · ${images}` : `${sizes} · nothing saved · ${images}`;
+      const images = `${formatCount(job.outcome.images_recompressed)}\u00a0images\u00a0recompressed`;
+      const texts =
+        job.outcome.texts_repacked > 0
+          ? `${formatCount(job.outcome.texts_repacked)}\u00a0${
+              job.outcome.texts_repacked === 1 ? 'text' : 'texts'
+            }\u00a0repacked · `
+          : '';
+      return saving
+        ? `${sizes} · saved ${saving} · ${texts}${images}`
+        : `${sizes} · nothing saved · ${texts}${images}`;
     }
     if (job.status === 'error' && job.error) {
       return job.error;
@@ -283,7 +291,7 @@
                     <span class="meta">{job.progress ? job.progress.entry_name : 'Starting…'}</span>
                   </span>
                 {:else}
-                  <span class="meta" class:error-text={job.status === 'error'}>{jobDetail(job)}</span>
+                  <span class="meta detail" class:error-text={job.status === 'error'}>{jobDetail(job)}</span>
                 {/if}
               </span>
               <span class="row-actions">
@@ -447,6 +455,12 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .meta.detail {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.25;
   }
 
   .meta.error-text {

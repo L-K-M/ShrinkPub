@@ -452,3 +452,140 @@ fn epub_extension_helper() {
     assert!(!has_epub_extension(Path::new("archive.zip")));
     assert!(!has_epub_extension(Path::new("epub")));
 }
+
+#[test]
+fn compressible_text_is_repacked_without_changing_its_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("Text.epub");
+    let text = "The quick brown fox jumps over the lazy dog. "
+        .repeat(800)
+        .into_bytes();
+    let tiny = b"hi".to_vec();
+    let mut seed = 0x1234_5678u32;
+    let random: Vec<u8> = (0..4096)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/text.xhtml",
+                data: text.clone(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/tiny.xhtml",
+                data: tiny.clone(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/random.txt",
+                data: random.clone(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+    assert!(report.output_bytes < report.input_bytes);
+    assert_eq!(report.texts_repacked, 1);
+
+    let mut archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
+    let decompressed = {
+        let mut entry = archive.by_name("OEBPS/text.xhtml").unwrap();
+        assert_eq!(entry.compression(), CompressionMethod::Deflated);
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).unwrap();
+        buf
+    };
+    assert_eq!(decompressed, text, "payload bytes must be identical");
+    assert_eq!(entry_bytes(&report.output_path, "OEBPS/tiny.xhtml"), tiny);
+    assert_eq!(entry_bytes(&report.output_path, "OEBPS/random.txt"), random);
+    // Tiny and incompressible text entries keep their original Stored packing.
+    let mut archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
+    assert_eq!(
+        archive.by_name("OEBPS/tiny.xhtml").unwrap().compression(),
+        CompressionMethod::Stored
+    );
+    assert_eq!(
+        archive.by_name("OEBPS/random.txt").unwrap().compression(),
+        CompressionMethod::Stored
+    );
+}
+
+#[test]
+fn recompressed_entries_keep_source_dates_and_permissions() {
+    use zip::DateTime;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("Dated.epub");
+    let date = DateTime::from_date_and_time(2021, 2, 3, 4, 5, 6).unwrap();
+    let photo = jpeg_bytes(&photo_like(900, 600), 95);
+    {
+        let file = fs::File::create(&input).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file(
+            "mimetype",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+        zip.start_file(
+            "OEBPS/photo.jpg",
+            SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .last_modified_time(date)
+                .unix_permissions(0o640),
+        )
+        .unwrap();
+        zip.write_all(&photo).unwrap();
+        zip.finish().unwrap();
+    }
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+    assert_eq!(report.images_recompressed, 1);
+
+    let mut archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
+    let entry = archive.by_name("OEBPS/photo.jpg").unwrap();
+    assert_eq!(entry.last_modified(), Some(date));
+    assert_eq!(entry.unix_mode().map(|mode| mode & 0o777), Some(0o640));
+}
+
+#[test]
+fn large_single_text_entry_above_eight_mib_is_repacked() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("BigText.epub");
+    let text = "A large book stored in one file. ".repeat(300_000); // ~9.3 MiB
+    assert!(text.len() > 8 * 1024 * 1024);
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/book.xhtml",
+                data: text.clone().into_bytes(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+    assert!(report.output_bytes < report.input_bytes);
+    assert_eq!(report.texts_repacked, 1);
+    assert_eq!(
+        entry_bytes(&report.output_path, "OEBPS/book.xhtml"),
+        text.as_bytes()
+    );
+}

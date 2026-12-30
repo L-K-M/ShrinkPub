@@ -73,8 +73,22 @@ fn main() -> ExitCode {
 }
 
 fn summarize(input: &std::path::Path, report: &ShrinkReport) -> String {
+    let texts = if report.texts_repacked > 0 {
+        let noun = if report.texts_repacked == 1 {
+            "text"
+        } else {
+            "texts"
+        };
+        format!(
+            ", {} {} repacked",
+            format_count(report.texts_repacked),
+            noun
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{} -> {} ({} -> {}, saved {}, {} images recompressed, {} kept as-is)",
+        "{} -> {} ({} -> {}, saved {}, {} images recompressed, {} kept as-is{texts})",
         input.display(),
         report.output_path.display(),
         format_bytes(report.input_bytes),
@@ -83,6 +97,19 @@ fn summarize(input: &std::path::Path, report: &ShrinkReport) -> String {
         report.images_recompressed,
         report.images_kept,
     )
+}
+
+/// Group thousands with commas for the text count ("2,273").
+fn format_count(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(character);
+    }
+    grouped
 }
 
 /// Human byte size, binary units, one decimal ("4.2 MiB").
@@ -127,6 +154,14 @@ mod tests {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(999), "999 B");
         assert_eq!(format_bytes(4 * 1024 * 1024 + 200 * 1024), "4.2 MiB");
+    }
+
+    #[test]
+    fn groups_thousands() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1,000");
+        assert_eq!(format_count(2_273), "2,273");
     }
 
     #[test]
