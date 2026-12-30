@@ -82,6 +82,35 @@ impl Quality {
         }
     }
 
+    /// Mean 8x8-window brightness SSIM a palette PNG should reach at this
+    /// tier. If the first palette falls short, the encoder retries with more
+    /// colours.
+    pub(crate) fn png_ssim_target(self) -> f32 {
+        match self {
+            Quality::VeryHigh => 0.985,
+            Quality::High => 0.975,
+            Quality::Medium => 0.96,
+            Quality::Low => 0.94,
+            Quality::VeryLow => 0.925,
+            Quality::Terrible => 0.91,
+            Quality::Atrocious => 0.90,
+        }
+    }
+
+    /// Mean SSIM below which a 256-colour palette is not decent enough for
+    /// this tier and the original PNG bytes are kept instead.
+    pub(crate) fn png_ssim_floor(self) -> f32 {
+        match self {
+            Quality::VeryHigh => 0.97,
+            Quality::High => 0.95,
+            Quality::Medium
+            | Quality::Low
+            | Quality::VeryLow
+            | Quality::Terrible
+            | Quality::Atrocious => 0.90,
+        }
+    }
+
     pub(crate) fn max_width(self) -> Option<u32> {
         match self {
             Quality::VeryHigh | Quality::High | Quality::Medium => None,
@@ -118,6 +147,8 @@ mod tests {
             assert!(pair[0].png_quality().1 > pair[1].png_quality().1);
             let cap = |q: Quality| q.max_width().unwrap_or(u32::MAX);
             assert!(cap(pair[0]) >= cap(pair[1]));
+            assert!(pair[0].png_ssim_target() >= pair[1].png_ssim_target());
+            assert!(pair[0].png_ssim_floor() >= pair[1].png_ssim_floor());
         }
     }
 }
