@@ -4,9 +4,9 @@
 //! quantized, or re-encoded is simply kept as-is by the caller. A broken
 //! image must never abort the shrink of a whole book.
 
-use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, SamplingFactor};
 use std::io::Cursor;
 
 use crate::Quality;
@@ -67,11 +67,98 @@ fn encode_jpeg(img: &DynamicImage, jpeg_quality: u8) -> Option<Vec<u8>> {
     // JPEG has no alpha; to_rgb8 drops it (EPUB JPEGs never carry meaningful
     // alpha anyway). Re-encoding also strips metadata, which is intended.
     let rgb = img.to_rgb8();
+    let width = u16::try_from(rgb.width()).ok()?;
+    let height = u16::try_from(rgb.height()).ok()?;
     let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, jpeg_quality)
-        .encode_image(&rgb)
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, jpeg_quality);
+    // Optimised tables save several percent with no visible change; see the
+    // measurement in the pull request. Progressive scans made files larger in
+    // this encoder and are left off.
+    encoder.set_optimized_huffman_tables(true);
+    encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
+    if has_sharp_colour_edges(rgb.as_raw(), rgb.width(), rgb.height()) {
+        encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    } else {
+        encoder.set_sampling_factor(SamplingFactor::F_2_2);
+    }
+    encoder
+        .encode(rgb.as_raw(), width, height, ColorType::Rgb)
         .ok()?;
     Some(out)
+}
+
+/// Detect pictures where 4:2:0 chroma subsampling would visibly bleed colour
+/// across sharp edges: red/blue lines and letters on white, screenshots and
+/// flat-colour comics. Works on pixel values, not names. A 2x2 block is
+/// "sharp" when its two chroma proxies (R-G and B-G) vary strongly inside the
+/// block; a handful of such blocks is enough (photos have few or none).
+fn has_sharp_colour_edges(rgb: &[u8], width: u32, height: u32) -> bool {
+    const SHARP_BLOCKS: usize = 4;
+    // A block whose total mean absolute chroma deviation exceeds 45 on the
+    // 0..255 proxy scale is a saturated colour edge (white-to-red is around 100).
+    const SHARP_DEVIATION_16: i32 = 45 * 16;
+
+    let width = width as usize;
+    let height = height as usize;
+    if width < 2 || height < 2 {
+        return false;
+    }
+    let row_bytes = width * 3;
+    let mut sharp = 0usize;
+
+    for y in (0..height - 1).step_by(2) {
+        let row0 = &rgb[y * row_bytes..y * row_bytes + row_bytes];
+        let row1 = &rgb[(y + 1) * row_bytes..(y + 1) * row_bytes + row_bytes];
+        for x in (0..width - 1).step_by(2) {
+            let p = x * 3;
+            let (r0, g0, b0) = (
+                i32::from(row0[p]),
+                i32::from(row0[p + 1]),
+                i32::from(row0[p + 2]),
+            );
+            let (r1, g1, b1) = (
+                i32::from(row0[p + 3]),
+                i32::from(row0[p + 4]),
+                i32::from(row0[p + 5]),
+            );
+            let (r2, g2, b2) = (
+                i32::from(row1[p]),
+                i32::from(row1[p + 1]),
+                i32::from(row1[p + 2]),
+            );
+            let (r3, g3, b3) = (
+                i32::from(row1[p + 3]),
+                i32::from(row1[p + 4]),
+                i32::from(row1[p + 5]),
+            );
+
+            let u0 = r0 - g0;
+            let u1 = r1 - g1;
+            let u2 = r2 - g2;
+            let u3 = r3 - g3;
+            let v0 = b0 - g0;
+            let v1 = b1 - g1;
+            let v2 = b2 - g2;
+            let v3 = b3 - g3;
+            let sum_u = u0 + u1 + u2 + u3;
+            let sum_v = v0 + v1 + v2 + v3;
+            let deviation = (4 * u0 - sum_u).abs()
+                + (4 * u1 - sum_u).abs()
+                + (4 * u2 - sum_u).abs()
+                + (4 * u3 - sum_u).abs()
+                + (4 * v0 - sum_v).abs()
+                + (4 * v1 - sum_v).abs()
+                + (4 * v2 - sum_v).abs()
+                + (4 * v3 - sum_v).abs();
+            if deviation > SHARP_DEVIATION_16 {
+                sharp += 1;
+                if sharp >= SHARP_BLOCKS {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn encode_quantized_png(img: &DynamicImage, (q_min, q_max): (u8, u8)) -> Option<Vec<u8>> {
@@ -140,6 +227,66 @@ mod tests {
         };
         assert!(recompress(ImageKind::Jpeg, &png, Quality::Medium).is_none());
         assert!(recompress(ImageKind::Png, &png, Quality::Medium).is_some());
+    }
+
+    fn jpeg_sof_sampling(data: &[u8]) -> (u8, u8) {
+        let sof = data
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xC0])
+            .expect("baseline SOF");
+        let sampling = data[sof + 4 + 7];
+        ((sampling >> 4) & 0x0F, sampling & 0x0F)
+    }
+
+    fn encode_test_jpeg(img: &DynamicImage) -> Vec<u8> {
+        encode_jpeg(img, 70).expect("encode jpeg")
+    }
+
+    #[test]
+    fn sharp_colour_line_art_and_screenshots_keep_444() {
+        // Red and blue lines and letters on white, like coloured diagrams/UI.
+        let img = image::RgbImage::from_fn(240, 120, |x, y| {
+            let red_line = x % 24 == 0 || y % 24 == 0;
+            let blue_text = (40..44).contains(&x) && (20..100).contains(&y);
+            if red_line {
+                image::Rgb([210, 20, 20])
+            } else if blue_text {
+                image::Rgb([20, 40, 210])
+            } else {
+                image::Rgb([255, 255, 255])
+            }
+        });
+        let out = encode_test_jpeg(&DynamicImage::ImageRgb8(img));
+        assert_eq!(jpeg_sof_sampling(&out), (1, 1));
+
+        // A flat-colour comic panel with dark outlines.
+        let comic = image::RgbImage::from_fn(200, 160, |x, y| {
+            if x % 40 == 0 || y % 40 == 0 {
+                image::Rgb([0, 0, 0])
+            } else {
+                image::Rgb([220, 40, 30])
+            }
+        });
+        let out = encode_test_jpeg(&DynamicImage::ImageRgb8(comic));
+        assert_eq!(jpeg_sof_sampling(&out), (1, 1));
+    }
+
+    #[test]
+    fn smooth_photo_uses_420() {
+        let img = image::RgbImage::from_fn(240, 160, |x, y| {
+            image::Rgb([
+                (x * 255 / 240) as u8,
+                (y * 255 / 160) as u8,
+                ((x + y) * 255 / 400) as u8,
+            ])
+        });
+        assert!(!has_sharp_colour_edges(
+            img.as_raw(),
+            img.width(),
+            img.height()
+        ));
+        let out = encode_test_jpeg(&DynamicImage::ImageRgb8(img));
+        assert_eq!(jpeg_sof_sampling(&out), (2, 2));
     }
 
     #[test]

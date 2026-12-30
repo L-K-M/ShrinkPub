@@ -242,7 +242,15 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
 #[test]
 fn images_that_would_grow_are_kept_byte_identical() {
     let dir = tempfile::tempdir().unwrap();
-    let tiny = jpeg_bytes(&photo_like(4, 4), 5);
+    // Encode at the same Very High settings so recompression cannot improve it.
+    let tiny_img = photo_like(4, 4);
+    let mut tiny = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut tiny, 90);
+    encoder.set_optimized_huffman_tables(true);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+    encoder
+        .encode(tiny_img.as_raw(), 4, 4, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
     let input = dir.path().join("Tiny.epub");
     write_fixture(
         &input,
