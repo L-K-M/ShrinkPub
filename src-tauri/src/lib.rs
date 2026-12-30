@@ -1,4 +1,5 @@
 mod commands;
+mod files;
 mod models;
 mod system_colors;
 mod updates;
@@ -12,6 +13,7 @@ pub fn run() {
             commands::inspect_paths,
             commands::shrink_epub_file,
             commands::get_system_colors,
+            files::output_exists,
             updates::check_self_update,
             updates::open_release_url,
         ])

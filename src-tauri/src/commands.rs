@@ -36,6 +36,7 @@ pub fn inspect_paths(paths: Vec<String>) -> Vec<PathInfo> {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| raw.clone()),
                 size_bytes: metadata.as_ref().map_or(0, |m| m.len()),
+                modified_ms: metadata.as_ref().and_then(crate::files::modified_ms),
                 is_dir,
                 is_epub: !is_dir && has_epub_extension(path),
                 path: raw,
