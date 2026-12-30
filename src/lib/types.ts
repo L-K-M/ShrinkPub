@@ -44,7 +44,11 @@ export type QualityTier =
 
 /** One row in the UI's file list (frontend-only state). */
 export interface ShrinkJob {
+  /** Stable id for the row itself. */
   id: string;
+  /** Id of the run currently or most recently working for this row; each
+   *  start gets a fresh one so a cancelled run's late result is ignored. */
+  runId: string | null;
   path: string;
   name: string;
   sizeBytes: number;
@@ -52,7 +56,7 @@ export interface ShrinkJob {
   quality: QualityTier;
   /** False for rejected drops (folders, non-EPUBs) — no quality dropdown. */
   shrinkable: boolean;
-  status: 'working' | 'done' | 'error';
+  status: 'queued' | 'working' | 'stopping' | 'done' | 'stopped' | 'error';
   progress: ShrinkProgress | null;
   outcome: ShrinkOutcome | null;
   error: string | null;

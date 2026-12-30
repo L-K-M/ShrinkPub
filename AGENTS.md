@@ -58,6 +58,9 @@ write error the partial file is deleted instead.
 ## Core API (`shrinkpub-core`)
 
 - `shrink_epub(input: &Path, quality: Quality, progress: impl FnMut(Progress)) -> Result<ShrinkReport, ShrinkError>`
+- `shrink_epub_cancellable(input, quality, progress, cancel: &AtomicBool)` — same
+  pipeline, checking `cancel` between entries; a cancelled run removes its
+  `.part` file and returns `ShrinkError::Cancelled`.
 - `Quality` — 7 tiers (`veryhigh` … `atrocious`), each mapping to a JPEG
   quality, an imagequant (min, max) range, and an optional max width
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.
@@ -78,7 +81,15 @@ Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
 - `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — name/size/is_dir/is_epub
   for dropped or picked paths.
 - `shrink_epub_file(job_id, path, quality) -> ShrinkOutcome` — runs the engine
-  on a blocking thread; several jobs may run concurrently.
+  on a blocking thread; the frontend keeps at most two running and queues the
+  rest. Each start gets a fresh run id (`job_id`) so a row can stop and start
+  again while its older run unwinds; the run registers a cancellation flag in
+  the managed `JobRegistry`.
+- `cancel_shrink(job_id) -> bool` — sets that run's flag so the engine stops
+  between entries (also just before finishing the archive) and removes its
+  partial output. A working row shows `Stopping…` until the engine returns,
+  then `Stopped` with a `Shrink` button; each working row also has its own
+  `Cancel` button beside the trash.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.
 - `updates::check_self_update` / `updates::open_release_url` — the family's
   drop-in GitHub release notice (see below).
@@ -118,7 +129,7 @@ involved are designed to be copied between sibling apps unchanged.
 - Engine: `crates/shrinkpub-core/tests/shrink.rs` builds fixture EPUBs in-test
   (no binary fixtures) and asserts the §Product guarantees: no litter, byte-safe
   originals, OCF-compliant output, keep-if-smaller, collision naming, tier
-  ordering, downscaling, EPUB rejection, progress coverage.
+  ordering, downscaling, EPUB rejection, progress coverage, cancellation.
 - Unit tests live inline (`#[cfg(test)] mod tests`) in `quality.rs`,
   `image_codec.rs`, `updates.rs`, and the CLI.
 - Everything runs with one `cargo test --workspace` (frontend must be built

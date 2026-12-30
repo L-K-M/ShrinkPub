@@ -4,9 +4,12 @@
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
-use shrinkpub_core::{has_epub_extension, shrink_epub, Progress, Quality, ShrinkError};
+use shrinkpub_core::{
+    has_epub_extension, shrink_epub, shrink_epub_cancellable, Progress, Quality, ShrinkError,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -443,6 +446,62 @@ fn progress_covers_every_entry() {
     assert!(seen
         .iter()
         .any(|(_, _, name)| name == "OEBPS/images/photo.jpg"));
+}
+
+#[test]
+fn cancellation_removes_the_partial_output_and_keeps_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let before = fs::read(&input).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let result = shrink_epub_cancellable(
+        &input,
+        Quality::Medium,
+        |progress| {
+            if progress.index == 1 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+        &cancel,
+    );
+
+    assert!(matches!(result, Err(ShrinkError::Cancelled)));
+    assert_eq!(dir_entries(dir.path()), vec!["Book.epub"]);
+    assert_eq!(fs::read(&input).unwrap(), before);
+}
+
+#[test]
+fn cancellation_on_the_last_entry_still_removes_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let cancel = AtomicBool::new(false);
+
+    let result = shrink_epub_cancellable(
+        &input,
+        Quality::Medium,
+        |progress| {
+            if progress.index + 1 == progress.total {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+        &cancel,
+    );
+
+    assert!(matches!(result, Err(ShrinkError::Cancelled)));
+    assert_eq!(dir_entries(dir.path()), vec!["Book.epub"]);
+}
+
+#[test]
+fn cancellation_before_start_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let cancel = AtomicBool::new(true);
+
+    let result = shrink_epub_cancellable(&input, Quality::Medium, |_| {}, &cancel);
+
+    assert!(matches!(result, Err(ShrinkError::Cancelled)));
+    assert_eq!(dir_entries(dir.path()), vec!["Book.epub"]);
 }
 
 #[test]

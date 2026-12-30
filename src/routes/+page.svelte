@@ -31,6 +31,13 @@
     { value: 'atrocious', label: 'Atrocious' }
   ];
   const QUALITY_STORAGE_KEY = 'shrinkpub.quality';
+  // Large drops wait in a short queue instead of starting one blocking job per
+  // book at once. This is the single place to change how many books shrink at
+  // a time (the engine may also use several cores inside one book).
+  const MAX_CONCURRENT_BOOKS = 2;
+  // Run ids that still occupy a worker slot, including a run whose row was
+  // removed or is stopping while the engine finishes its current picture.
+  const activeRuns = new Set<string>();
 
   const appWindow = getCurrentWindow();
   const windowManager = new WindowManager();
@@ -50,6 +57,37 @@
       .reduce((sum, job) => sum + Math.max(0, job.outcome!.input_bytes - job.outcome!.output_bytes), 0)
   );
   const doneCount = $derived(jobs.filter((job) => job.status === 'done').length);
+  const hasActiveJobs = $derived(
+    jobs.some((job) => job.status === 'working' || job.status === 'queued')
+  );
+  const hasFinishedJobs = $derived(
+    jobs.some(
+      (job) =>
+        job.status !== 'working' && job.status !== 'stopping' && job.status !== 'queued'
+    )
+  );
+  // A quiet live region for screen readers: status changes update this text
+  // (waiting -> shrinking -> done), while per-entry progress does not.
+  const statusSummary = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const job of jobs) {
+      const status = String(job.status);
+      counts.set(status, (counts.get(status) ?? 0) + 1);
+    }
+    const order = ['queued', 'working', 'stopping', 'stopped', 'error', 'done'];
+    const words: Record<string, string> = {
+      queued: 'waiting',
+      working: 'shrinking',
+      stopping: 'stopping',
+      stopped: 'stopped',
+      error: 'failed',
+      done: 'done'
+    };
+    return order
+      .filter((status) => counts.has(status))
+      .map((status) => `${counts.get(status)} ${words[status] ?? status}`)
+      .join(', ');
+  });
 
   onMount(() => {
     loadPersistedQuality();
@@ -60,8 +98,10 @@
     });
 
     const unlistenProgress = TauriService.listenShrinkProgress((progress) => {
-      const job = jobs.find((candidate) => candidate.id === progress.job_id);
-      if (job && job.status === 'working') {
+      const job = jobs.find(
+        (candidate) => candidate.runId === progress.job_id && candidate.status === 'working'
+      );
+      if (job) {
         job.progress = progress;
       }
     });
@@ -131,21 +171,24 @@
       return;
     }
 
+    let queuedAny = false;
     for (const info of infos) {
-      // Skip files that are already in the list and not finished.
+      // Skip files that are already queued or running.
       const active = jobs.some(
-        (job) => job.path === info.path && job.status === 'working'
+        (job) =>
+          job.path === info.path && (job.status === 'working' || job.status === 'queued')
       );
       if (active) continue;
 
       const job: ShrinkJob = {
         id: crypto.randomUUID(),
+        runId: null,
         path: info.path,
         name: info.name,
         sizeBytes: info.size_bytes,
         quality: defaultQuality,
         shrinkable: !info.is_dir && info.is_epub,
-        status: 'working',
+        status: 'queued',
         progress: null,
         outcome: null,
         error: null
@@ -160,46 +203,126 @@
       }
 
       jobs.push(job);
-      if (job.status === 'working') {
-        void runJob(job.id);
-      }
+      if (job.status === 'queued') queuedAny = true;
+    }
+    if (queuedAny) startQueued();
+  }
+
+  /** Start waiting rows while fewer than MAX_CONCURRENT_BOOKS are running. */
+  function startQueued() {
+    while (activeRuns.size < MAX_CONCURRENT_BOOKS) {
+      const next = jobs.find((job) => job.status === 'queued');
+      if (!next) return;
+      const runId = crypto.randomUUID();
+      activeRuns.add(runId);
+      next.status = 'working';
+      next.runId = runId;
+      void runJob(next.id, runId);
     }
   }
 
-  async function runJob(jobId: string) {
+  async function runJob(jobId: string, runId: string) {
     const job = jobs.find((candidate) => candidate.id === jobId);
     if (!job) return;
     try {
-      const outcome = await TauriService.shrinkEpubFile(job.id, job.path, job.quality);
-      job.outcome = outcome;
-      job.status = 'done';
+      const outcome = await TauriService.shrinkEpubFile(runId, job.path, job.quality);
+      const current = jobs.find((candidate) => candidate.id === jobId);
+      // Ignore a late result from an older run of this row.
+      if (!current || current.runId !== runId) return;
+      current.outcome = outcome;
+      current.error = null;
+      current.status = 'done';
+      current.runId = null;
+      current.progress = null;
     } catch (error) {
-      job.error = error instanceof Error ? error.message : String(error);
-      job.status = 'error';
-      notifications.add(`${job.name}: ${job.error}`, 'error');
+      const current = jobs.find((candidate) => candidate.id === jobId);
+      // The row was removed, or a newer run took over: ignore this result.
+      if (!current || current.runId !== runId) return;
+      if (current.status === 'stopping') {
+        current.status = 'stopped';
+        current.runId = null;
+        current.progress = null;
+        current.outcome = null;
+        current.error = null;
+        return;
+      }
+      current.error = error instanceof Error ? error.message : String(error);
+      current.status = 'error';
+      current.runId = null;
+      current.progress = null;
+      notifications.add(`${current.name}: ${current.error}`, 'error');
     } finally {
-      job.progress = null;
+      const current = jobs.find((candidate) => candidate.id === jobId);
+      if (current && current.runId === runId) current.progress = null;
+      activeRuns.delete(runId);
+      startQueued();
     }
+  }
+
+  /** Stop just this book's run; the row stays so it can be started again. */
+  function cancelJob(job: ShrinkJob) {
+    if (job.status !== 'working' || !job.runId) return;
+    const runId = job.runId;
+    job.status = 'stopping';
+    void TauriService.cancelShrink(runId)
+      .then(() => {})
+      .catch((error) => {
+        if (job.status === 'stopping' && job.runId === runId) {
+          job.status = 'working';
+          notifications.add(error instanceof Error ? error.message : String(error), 'error');
+        }
+      });
   }
 
   /** A finished row's quality was changed: shrink that book again at the new
    *  tier. The previous output stays on disk (nothing is ever deleted); the
    *  row shows the newest result. */
   function reshrink(job: ShrinkJob) {
-    if (!job.shrinkable || job.status === 'working') return;
-    job.status = 'working';
+    if (
+      !job.shrinkable ||
+      job.status === 'working' ||
+      job.status === 'stopping' ||
+      job.status === 'queued'
+    )
+      return;
+    job.status = 'queued';
+    job.runId = null;
     job.outcome = null;
     job.error = null;
     job.progress = null;
-    void runJob(job.id);
+    startQueued();
   }
 
   function removeJob(jobId: string) {
-    jobs = jobs.filter((job) => job.id !== jobId);
+    const job = jobs.find((candidate) => candidate.id === jobId);
+    if (!job) return;
+    if (job.runId) {
+      void TauriService.cancelShrink(job.runId).catch(() => {});
+    }
+    jobs = jobs.filter((candidate) => candidate.id !== jobId);
+  }
+
+  function stopAll() {
+    for (const job of jobs) {
+      if (job.status === 'working') {
+        if (job.runId) {
+          void TauriService.cancelShrink(job.runId).catch(() => {});
+        }
+        job.status = 'stopping';
+      } else if (job.status === 'queued') {
+        job.status = 'stopped';
+        job.runId = null;
+        job.progress = null;
+        job.outcome = null;
+        job.error = null;
+      }
+    }
   }
 
   function clearFinished() {
-    jobs = jobs.filter((job) => job.status === 'working');
+    jobs = jobs.filter(
+      (job) => job.status === 'working' || job.status === 'stopping' || job.status === 'queued'
+    );
   }
 
   async function revealOutput(job: ShrinkJob) {
@@ -244,6 +367,8 @@
   class:drop-active={isDropActive}
   style={windowStyle}
 >
+  <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{statusSummary}</p>
+
   <TitleBar
     title="ShrinkPub"
     focused={windowFocused}
@@ -271,17 +396,29 @@
               <span class="file-icon"><ArchiveFileIcon size={28} alt="" /></span>
               <span class="texts">
                 <span class="file-name" title={job.path}>{job.name}</span>
-                {#if job.status === 'working'}
+                {#if job.status === 'working' || job.status === 'stopping'}
                   <span class="working">
                     <ProgressBar
                       value={job.progress ? job.progress.index + 1 : 0}
                       max={job.progress ? job.progress.total : 1}
                       height={10}
                       indeterminate={!job.progress}
-                      ariaLabel={`Shrinking ${job.name}`}
+                      ariaLabel={job.status === 'stopping'
+                        ? `Stopping ${job.name}`
+                        : `Shrinking ${job.name}`}
                     />
-                    <span class="meta">{job.progress ? job.progress.entry_name : 'Starting…'}</span>
+                    <span class="meta">
+                      {job.status === 'stopping'
+                        ? 'Stopping…'
+                        : job.progress
+                          ? job.progress.entry_name
+                          : 'Starting…'}
+                    </span>
                   </span>
+                {:else if job.status === 'queued'}
+                  <span class="meta">Waiting…</span>
+                {:else if job.status === 'stopped'}
+                  <span class="meta">Stopped</span>
                 {:else}
                   <span class="meta" class:error-text={job.status === 'error'}>{jobDetail(job)}</span>
                 {/if}
@@ -292,11 +429,21 @@
                     <Dropdown
                       options={QUALITY_OPTIONS}
                       bind:value={job.quality}
-                      disabled={job.status === 'working'}
+                      disabled={job.status === 'working' ||
+                        job.status === 'stopping' ||
+                        job.status === 'queued'}
                       title="Quality for this book — changing it shrinks it again"
                       onchange={() => reshrink(job)}
                     />
                   </span>
+                {/if}
+                {#if job.status === 'working' || job.status === 'stopping'}
+                  <Button onclick={() => cancelJob(job)} disabled={job.status === 'stopping'}>
+                    {job.status === 'stopping' ? 'Stopping…' : 'Cancel'}
+                  </Button>
+                {/if}
+                {#if job.status === 'stopped'}
+                  <Button onclick={() => reshrink(job)}>Shrink</Button>
                 {/if}
                 {#if job.status === 'done'}
                   <Button onclick={() => revealOutput(job)}>Show</Button>
@@ -310,9 +457,12 @@
         </ul>
         <div class="list-actions">
           <Button onclick={chooseFiles}>Add Files…</Button>
-          <Button onclick={clearFinished} disabled={jobs.every((job) => job.status === 'working')}>
+          <Button onclick={clearFinished} disabled={!hasFinishedJobs}>
             Clear Finished
           </Button>
+          {#if hasActiveJobs}
+            <Button onclick={stopAll} title="Stop all running books">Stop</Button>
+          {/if}
         </div>
       {/if}
     </main>
@@ -359,6 +509,18 @@
     height: 100vh;
     overflow: hidden;
     background: var(--system7-color-paper, #fff);
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   .drop-active .content {
