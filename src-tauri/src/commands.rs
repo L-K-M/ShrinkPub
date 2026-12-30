@@ -46,7 +46,8 @@ pub fn inspect_paths(paths: Vec<String>) -> Vec<PathInfo> {
 
 /// Turn an engine error into a short message for the window. The core errors
 /// carry full paths and zip details so the CLI can explain itself; the window
-/// shows only the problem and its likely fix.
+/// shows the problem and its likely fix, including the helpful reasons the
+/// engine gives for empty files, folders and copy-protected books.
 fn user_error(error: &ShrinkError) -> String {
     match error {
         ShrinkError::Read { source, .. } => match source.kind() {
@@ -56,10 +57,7 @@ fn user_error(error: &ShrinkError) -> String {
             }
             _ => "Could not read this book.".into(),
         },
-        ShrinkError::NotAnEpub { reason, .. } if reason.starts_with("no EPUB mimetype") => {
-            "This file is not an EPUB.".into()
-        }
-        ShrinkError::NotAnEpub { .. } => "This is not an EPUB, or the file is damaged.".into(),
+        ShrinkError::NotAnEpub { reason, .. } => not_epub_message(reason),
         ShrinkError::CreateOutput { source, .. } => match source.kind() {
             std::io::ErrorKind::PermissionDenied => {
                 "Could not create the shrunk copy: permission denied.".into()
@@ -69,8 +67,43 @@ fn user_error(error: &ShrinkError) -> String {
             }
             _ => "Could not create the shrunk copy.".into(),
         },
-        ShrinkError::Write { .. } => "Could not finish writing the shrunk copy.".into(),
+        // Write and the newer Protected/Damaged/WriteIo variants keep their
+        // reason through the Display text, with the local path left out.
+        other => other_user_error(other),
     }
+}
+
+fn not_epub_message(reason: &str) -> String {
+    if reason.starts_with("no EPUB mimetype") {
+        "This file is not an EPUB.".into()
+    } else if reason.starts_with("the file is empty") {
+        "This file is empty.".into()
+    } else if reason.starts_with("it is a folder") {
+        "This is a folder, not an EPUB file.".into()
+    } else if reason.contains("folder with an .epub name") {
+        "This is an unpacked EPUB folder. Export the book as an .epub file first.".into()
+    } else if reason.contains("not a supported ZIP") {
+        "This is not an EPUB ShrinkPub can read: its ZIP format is not supported.".into()
+    } else {
+        "This is not an EPUB, or the file is damaged.".into()
+    }
+}
+
+fn other_user_error(error: &ShrinkError) -> String {
+    let raw = error.to_string();
+    if raw.contains("copy-protected") {
+        return "This book is copy-protected and cannot be shrunk.".into();
+    }
+    if let Some((_, reason)) = raw.split_once("is damaged and cannot be read: ") {
+        return format!(
+            "This book is damaged and cannot be read: {}.",
+            reason.trim_end_matches('.')
+        );
+    }
+    if raw.contains("writing") || raw.starts_with("cannot write") {
+        return "Could not finish writing the shrunk copy.".into();
+    }
+    "This book could not be shrunk.".into()
 }
 
 /// Shrink one EPUB at the given quality tier. Runs on a blocking thread so
@@ -149,6 +182,27 @@ mod tests {
         };
         assert_eq!(user_error(&no_container), "This file is not an EPUB.");
 
+        let empty = ShrinkError::NotAnEpub {
+            path: path.clone(),
+            reason: "the file is empty".into(),
+        };
+        assert_eq!(user_error(&empty), "This file is empty.");
+
+        let folder = ShrinkError::NotAnEpub {
+            path: path.clone(),
+            reason: "it is a folder".into(),
+        };
+        assert_eq!(user_error(&folder), "This is a folder, not an EPUB file.");
+
+        let unpacked = ShrinkError::NotAnEpub {
+            path: path.clone(),
+            reason: "this is a folder with an .epub name, such as Apple Books' unpacked books; export the book as an .epub file first".into(),
+        };
+        assert_eq!(
+            user_error(&unpacked),
+            "This is an unpacked EPUB folder. Export the book as an .epub file first."
+        );
+
         let missing = ShrinkError::Read {
             path: path.clone(),
             source: std::io::Error::new(ErrorKind::NotFound, "no such file"),
@@ -163,7 +217,15 @@ mod tests {
             user_error(&denied),
             "Could not create the shrunk copy: permission denied."
         );
-        for error in [&not_epub, &no_container, &missing, &denied] {
+        for error in [
+            &not_epub,
+            &no_container,
+            &empty,
+            &folder,
+            &unpacked,
+            &missing,
+            &denied,
+        ] {
             assert!(!user_error(error).contains("/Users/"));
         }
     }
