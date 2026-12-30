@@ -60,7 +60,7 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
 
     match kind {
         ImageKind::Jpeg => encode_jpeg(&img, quality.jpeg_quality()),
-        ImageKind::Png => encode_quantized_png(&img, quality.png_quality()),
+        ImageKind::Png => encode_quantized_png(&img, quality),
     }
 }
 
@@ -75,14 +75,17 @@ fn encode_jpeg(img: &DynamicImage, jpeg_quality: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn encode_quantized_png(img: &DynamicImage, (q_min, q_max): (u8, u8)) -> Option<Vec<u8>> {
+fn encode_quantized_png(img: &DynamicImage, quality: Quality) -> Option<Vec<u8>> {
     let rgba = img.to_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    let (q_min, q_max) = quality.png_quality();
 
     // Screenshots, diagrams and line art usually fit a 256-color palette
     // exactly. Build that palette without touching the lossy quantizer: pixels
     // stay identical, no dithering noise is added, and large flat images skip
-    // imagequant's much heavier allocations.
+    // imagequant's much heavier allocations. Below Medium the lossy palette is
+    // much smaller, so keep the exact one only when it is not noticeably
+    // larger than the lossy result.
     let eight_bit = matches!(
         img,
         DynamicImage::ImageLuma8(_)
@@ -92,31 +95,49 @@ fn encode_quantized_png(img: &DynamicImage, (q_min, q_max): (u8, u8)) -> Option<
     );
     let exact = if eight_bit {
         exact_palette(&rgba)
+            .and_then(|(palette, indexed)| encode_palette(&palette, &indexed, width, height))
     } else {
         None
     };
-    let (palette, indexed) = match exact {
-        Some(exact) => exact,
-        None => {
-            let pixels: Vec<imagequant::RGBA> = rgba
-                .pixels()
-                .map(|p| imagequant::RGBA::new(p[0], p[1], p[2], p[3]))
-                .collect();
 
-            // A target below 100 makes imagequant *degrade toward the target*,
-            // and it tightens the q_min floor 3× for images that already fit a
-            // 256-color palette — so charts/line art (the common EPUB PNG) can
-            // fail the floor even though they'd convert to an indexed palette
-            // losslessly. Retrying at target 100 turns those into the optimal
-            // palette conversion (also the smaller file: fewer colors mean
-            // more dithering noise, not fewer bytes), while photos that truly
-            // can't meet the floor still fail both attempts and are kept as-is
-            // by the caller.
-            quantize(&pixels, width, height, q_min, q_max)
-                .or_else(|| quantize(&pixels, width, height, q_min, 100))?
+    if matches!(quality, Quality::VeryHigh | Quality::High | Quality::Medium) {
+        if exact.is_some() {
+            return exact;
         }
-    };
+    } else if let Some(exact) = exact {
+        if let Some(lossy) = encode_lossy_png(&rgba, width, height, q_min, q_max) {
+            if exact.len() * 100 > lossy.len() * 105 {
+                return Some(lossy);
+            }
+        }
+        return Some(exact);
+    }
 
+    encode_lossy_png(&rgba, width, height, q_min, q_max)
+}
+
+fn encode_lossy_png(
+    rgba: &image::RgbaImage,
+    width: usize,
+    height: usize,
+    q_min: u8,
+    q_max: u8,
+) -> Option<Vec<u8>> {
+    let pixels: Vec<imagequant::RGBA> = rgba
+        .pixels()
+        .map(|p| imagequant::RGBA::new(p[0], p[1], p[2], p[3]))
+        .collect();
+
+    // A target below 100 makes imagequant *degrade toward the target*, and it
+    // tightens the q_min floor 3× for images that already fit a 256-color
+    // palette — so charts/line art (the common EPUB PNG) can fail the floor
+    // even though they'd convert to an indexed palette losslessly. Retrying
+    // at target 100 turns those into the optimal palette conversion (also the
+    // smaller file: fewer colors mean more dithering noise, not fewer bytes),
+    // while photos that truly can't meet the floor still fail both attempts
+    // and are kept as-is by the caller.
+    let (palette, indexed) = quantize(&pixels, width, height, q_min, q_max)
+        .or_else(|| quantize(&pixels, width, height, q_min, 100))?;
     encode_palette(&palette, &indexed, width, height)
 }
 
@@ -159,9 +180,18 @@ fn exact_palette(rgba: &image::RgbaImage) -> Option<Quantized> {
     let mut lookup: HashMap<[u8; 4], u8> = HashMap::with_capacity(256);
     let mut palette: Vec<imagequant::RGBA> = Vec::with_capacity(256);
     let mut indexed = Vec::with_capacity(rgba.as_raw().len() / 4);
+    let mut last_key = [0u8; 4];
+    let mut last_index = 0u8;
+    let mut have_last = false;
 
     for pixel in rgba.as_raw().as_chunks::<4>().0 {
         let key = *pixel;
+        // Flat artwork has long runs of the same colour; skip the hash lookup
+        // for repeats of the previous pixel.
+        if have_last && key == last_key {
+            indexed.push(last_index);
+            continue;
+        }
         let index = match lookup.get(&key) {
             Some(&index) => index,
             None => {
@@ -174,6 +204,9 @@ fn exact_palette(rgba: &image::RgbaImage) -> Option<Quantized> {
                 index
             }
         };
+        last_key = key;
+        last_index = index;
+        have_last = true;
         indexed.push(index);
     }
 
@@ -222,6 +255,39 @@ mod tests {
         };
         assert!(recompress(ImageKind::Jpeg, &png, Quality::Medium).is_none());
         assert!(recompress(ImageKind::Png, &png, Quality::Medium).is_some());
+    }
+
+    #[test]
+    fn exact_palette_is_used_above_medium_and_checked_below() {
+        let img = image::RgbImage::from_fn(128, 128, |x, y| {
+            let cell = ((x / 8) + (y / 8) * 16) as u8;
+            image::Rgb([100 + cell / 16, 100 + (cell % 16), 200])
+        });
+        let mut input = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut input), ImageFormat::Png)
+            .unwrap();
+        let before = lodepng::decode32(&input).unwrap();
+
+        let high = recompress(ImageKind::Png, &input, Quality::High).unwrap();
+        let after_high = lodepng::decode32(&high).unwrap();
+        assert!(after_high.buffer == before.buffer, "High must stay exact");
+
+        let low = recompress(ImageKind::Png, &input, Quality::Low).unwrap();
+        let after_low = lodepng::decode32(&low).unwrap();
+        assert!(
+            after_low.buffer != before.buffer,
+            "Low chose exact: low {} high {} input {}",
+            low.len(),
+            high.len(),
+            input.len()
+        );
+        assert!(
+            low.len() * 100 <= high.len() * 105,
+            "low {} vs exact {}",
+            low.len(),
+            high.len()
+        );
     }
 
     #[test]
