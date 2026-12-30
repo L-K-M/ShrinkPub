@@ -6,6 +6,7 @@
   import {
     ArchiveFileIcon,
     Button,
+    Checkbox,
     Dropdown,
     ModalDialog,
     Notification,
@@ -19,6 +20,7 @@
   import { TauriService } from '#lib/tauri.ts';
   import { WindowManager } from '#lib/windowManager.ts';
   import { notifications } from '#lib/util/notifications.ts';
+  import { automaticCheckEnabled, setAutomaticCheck } from '#lib/updateChecker.ts';
   import { formatBytes, formatSaving } from '#lib/util/format.ts';
 
   const QUALITY_OPTIONS: { value: QualityTier; label: string }[] = [
@@ -38,6 +40,7 @@
   let jobs = $state<ShrinkJob[]>([]);
   let defaultQuality = $state<QualityTier>('medium');
   let settingsOpen = $state(false);
+  let checkForUpdates = $state(automaticCheckEnabled());
   let windowFocused = $state(true);
   let isWindowShaded = $state(false);
   let isDropActive = $state(false);
@@ -93,6 +96,11 @@
     } catch {
       // localStorage unavailable: keep the default.
     }
+  }
+
+  function persistCheckForUpdates(enabled: boolean) {
+    checkForUpdates = enabled;
+    setAutomaticCheck(enabled);
   }
 
   function persistDefaultQuality(value: string) {
@@ -342,6 +350,19 @@
           Newly added books start shrinking at this quality. Every book also has its own
           selector in the list — changing it shrinks that book again at the new quality.
         </p>
+        <div class="s7-form-group update-setting">
+          <Checkbox
+            id="check-for-updates"
+            checked={checkForUpdates}
+            onchange={persistCheckForUpdates}
+          >
+            Check for updates at startup
+          </Checkbox>
+        </div>
+        <p class="settings-hint">
+          ShrinkPub then asks GitHub once a day whether a newer version exists. It never
+          downloads or installs an update by itself.
+        </p>
         <div class="s7-actions">
           <Button variant="primary" onclick={() => (settingsOpen = false)}>Done</Button>
         </div>
@@ -484,6 +505,10 @@
 
   .settings-title {
     margin: 0 0 12px;
+  }
+
+  .update-setting {
+    margin-top: 18px;
   }
 
   .settings-hint {
