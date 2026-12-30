@@ -15,6 +15,7 @@ authors = ["ShrinkPub contributors"]
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+jpeg-encoder = "0.7.1"
 imagequant = "4"
 lodepng = "3"
 serde = { version = "1.0", features = ["derive"] }

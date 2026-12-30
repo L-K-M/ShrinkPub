@@ -64,7 +64,9 @@ write error the partial file is deleted instead.
 - `ShrinkReport { output_path, input_bytes, output_bytes, images_recompressed, images_kept, entries_total }`
 - `has_epub_extension(path)` — cheap pre-filter for drag-and-drop.
 - Module map: `lib.rs` (pipeline + errors), `quality.rs` (tiers),
-  `image_codec.rs` (JPEG re-encode, PNG quantization via imagequant+lodepng).
+  `image_codec.rs` (JPEG re-encode, PNG quantization via imagequant+lodepng),
+  `jpeg_interleave.rs` (folds the encoder's three component scans into one
+  interleaved baseline scan).
 
 ## CLI Contract (`crates/shrinkpub-cli`)
 

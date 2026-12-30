@@ -242,7 +242,14 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
 #[test]
 fn images_that_would_grow_are_kept_byte_identical() {
     let dir = tempfile::tempdir().unwrap();
-    let tiny = jpeg_bytes(&photo_like(4, 4), 5);
+    // Written just as Very High writes a grey picture, so nothing is left to gain.
+    let grey = DynamicImage::ImageRgb8(photo_like(4, 4)).to_luma8();
+    let mut tiny = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut tiny, 90);
+    encoder.set_optimized_huffman_tables(true);
+    encoder
+        .encode(grey.as_raw(), 4, 4, jpeg_encoder::ColorType::Luma)
+        .unwrap();
     let input = dir.path().join("Tiny.epub");
     write_fixture(
         &input,
