@@ -37,15 +37,19 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Recompressing an image for a handful of bytes is not worth losing a
-/// generation of quality, so require both a relative and an absolute saving.
+/// generation of quality. Require at least 5% saved, and either a kilobyte of
+/// savings or at least 20% of a small picture (so a book of hundreds of small
+/// diagrams still benefits).
 const MIN_SAVING_BYTES: usize = 1024;
 const MIN_SAVING_PERCENT: usize = 5;
+const LARGE_SAVING_PERCENT: usize = 20;
 
 fn is_meaningful_saving(original_len: usize, new_len: usize) -> bool {
     let Some(saved) = original_len.checked_sub(new_len) else {
         return false;
     };
-    saved >= MIN_SAVING_BYTES && saved * 100 >= original_len * MIN_SAVING_PERCENT
+    saved * 100 >= original_len * MIN_SAVING_PERCENT
+        && (saved >= MIN_SAVING_BYTES || saved * 100 >= original_len * LARGE_SAVING_PERCENT)
 }
 
 const EPUB_MIMETYPE: &str = "application/epub+zip";

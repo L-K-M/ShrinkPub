@@ -296,6 +296,39 @@ fn tiny_savings_are_not_worth_recompressing() {
 }
 
 #[test]
+fn large_relative_savings_on_small_pictures_are_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = jpeg_bytes(&photo_like(48, 48), 95);
+    let input = dir.path().join("SmallSaving.epub");
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/small.jpg",
+                data: small.clone(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::VeryHigh, |_| {}).unwrap();
+
+    assert_eq!(report.images_recompressed, 1);
+    assert_eq!(report.images_kept, 0);
+    let output = entry_bytes(&report.output_path, "OEBPS/small.jpg");
+    assert!(output.len() * 100 <= small.len() * 80);
+    assert!(
+        small.len() - output.len() < 1024,
+        "test should exercise the 20% branch, not the 1 KiB branch"
+    );
+}
+
+#[test]
 fn unquantizable_pngs_are_kept_at_high_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let noise = noise_png_bytes(300, 300);
