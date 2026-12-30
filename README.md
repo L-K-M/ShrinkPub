@@ -13,9 +13,6 @@ left behind on disk — the whole book is repacked in memory.
 
 ![Screenshot of ShrinkPub showing dropped EPUB files with their compression results and the quality selector](./media-sources/screenshot.png)
 
-> [!IMPORTANT]
-> LLM Disclosure: This project was developed with the assistance of large language models (AI coding tools).
-
 ## Installation
 
 The [latest release](https://github.com/L-K-M/ShrinkPub/releases/latest) has packages for macOS,
@@ -35,8 +32,8 @@ To build it yourself:
 git clone https://github.com/L-K-M/ShrinkPub.git
 cd ShrinkPub
 
-# Install dependencies
-npm install
+# Install dependencies (exactly the versions in the lock file)
+npm ci
 
 # Run in development mode
 npm run tauri dev
@@ -45,14 +42,17 @@ npm run tauri dev
 npm run tauri build
 ```
 
-The built bundles land in `src-tauri/target/release/bundle/`.
+The built bundles land in `target/release/bundle/`. That is the folder of the
+whole Cargo workspace, at the root of the repository.
 
 ## Command line
 
-The same engine ships as a CLI for batch use:
+The same engine is also a command line program for batch use, `shrinkpub`. The
+releases contain only the window, so build it yourself:
 
 ```bash
-cargo run -p shrinkpub-cli -- --quality low Book1.epub Book2.epub
+cargo build -p shrinkpub-cli --release
+target/release/shrinkpub --quality low Book1.epub Book2.epub
 ```
 
 ## How it shrinks

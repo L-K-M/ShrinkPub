@@ -9,12 +9,12 @@ the relevant secrets are present.
 ## Workflows
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | PRs + pushes to `main` | Type-check and build the SvelteKit frontend, then run `cargo fmt`/`clippy`/`test` across the workspace. |
-| `.github/workflows/release.yml` | Pushing a `v*.*.*` tag | Build the Tauri desktop bundles for macOS, Linux, and Windows and attach them to a GitHub Release. |
+| `.github/workflows/ci.yml` | PRs + pushes to `main` | Type-check and build the SvelteKit frontend, run `cargo fmt`/`clippy`/`test` across the workspace, then build the Linux packages (`.deb`, `.rpm`, AppImage), install the `.rpm` on Fedora and openSUSE, and build and start the Flatpak. |
+| `.github/workflows/release.yml` | Pushing a `v*.*.*` tag | Build the Tauri desktop bundles for macOS, Linux, and Windows, check and complete the Linux packages, and publish them in a GitHub Release. |
 
 ## Continuous integration (`ci.yml`)
 
-The CI workflow has two parallel jobs, then builds the Linux packages:
+The CI workflow has four jobs: two in parallel, then two for the Linux packages:
 
 - **Frontend (check & build)** — installs npm dependencies with `npm ci`, runs
   `npm run check` (`svelte-kit sync` + `svelte-check`), then builds the frontend.
@@ -86,7 +86,7 @@ The workflow:
 1. **Creates a draft GitHub Release** named `ShrinkPub v1.2.3` with auto-generated
    release notes. Tags containing `-` (e.g. `v1.2.3-rc.1`) are marked as
    pre-releases.
-2. **Builds the desktop bundles** with `tauri-apps/tauri-action@v0` across a
+2. **Builds the desktop bundles** with `tauri-apps/tauri-action@v1` across a
    four-way matrix and uploads each artifact to the draft release:
    - macOS Apple Silicon (`aarch64-apple-darwin`) — `.dmg` / `.app`
    - macOS Intel (`x86_64-apple-darwin`) — `.dmg` / `.app`
@@ -104,14 +104,18 @@ The workflow:
    half-built is published.
 
 Builds are **unsigned** unless the optional signing secrets below are configured.
-An unsigned macOS app still runs, but users will see Gatekeeper warnings;
-add the Apple secrets later to enable notarization without editing the workflow.
+macOS and Windows then hold unsigned packages back the first time. Add the
+Apple secrets later to enable signing and notarization without editing the
+workflow.
 
 ## Secrets
 
 All secrets are **optional** — the workflows build and release successfully
-without any of them. They only enable code signing / notarization and Tauri
-updater signing.
+without any of them. They only enable code signing and notarization.
+
+ShrinkPub has no updater, so there is nothing to sign an update with: the
+workflow would pass `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_PASSWORD` on if they were set, but nothing reads them.
 
 | Secret | Used for |
 | --- | --- |
@@ -121,8 +125,6 @@ updater signing.
 | `APPLE_ID` | Apple ID used for notarization. |
 | `APPLE_PASSWORD` | App-specific password for that Apple ID. |
 | `APPLE_TEAM_ID` | Apple Developer Team ID. |
-| `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater private signing key. |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password for the Tauri updater signing key. |
 
 `GITHUB_TOKEN` is provided automatically by GitHub Actions; you do not need to
 create it.
