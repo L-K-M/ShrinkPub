@@ -75,10 +75,13 @@ one file failed, `2` bad arguments (clap).
 ## Desktop App Contract (`src-tauri` + `src`)
 
 Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
-- `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — name/size/is_dir/is_epub
-  for dropped or picked paths. A folder expands recursively to the EPUB files
-  inside it (bounded depth/entries, hidden entries and symlinks skipped); a
-  folder with no EPUBs comes back as a folder row.
+- `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — async on a blocking
+  thread; name/size/is_dir/is_epub for dropped or picked paths. A folder expands
+  recursively to the EPUB files inside it (depth 32, 1,000,000 entries, 50,000
+  books; hidden entries, `__MACOSX`, symlinks and ShrinkPub's own
+  `(shrunk)`/`(shrunk N)` outputs are skipped). A folder with no usable books
+  comes back as a folder row with a `notice` (unpacked `.epub` folder, only
+  previous shrunk outputs, or truncated walk).
 - `shrink_epub_file(job_id, path, quality) -> ShrinkOutcome` — runs the engine
   on a blocking thread; several jobs may run concurrently.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.

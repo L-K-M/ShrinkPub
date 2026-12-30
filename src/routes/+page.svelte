@@ -15,7 +15,7 @@
     getSystem7WindowStyle
   } from '@lkmc/system7-ui';
 
-  import type { QualityTier, ShrinkJob, SystemColors } from '#lib/types.ts';
+  import type { PathInfo, QualityTier, ShrinkJob, SystemColors } from '#lib/types.ts';
   import { TauriService } from '#lib/tauri.ts';
   import { WindowManager } from '#lib/windowManager.ts';
   import { notifications } from '#lib/util/notifications.ts';
@@ -153,7 +153,7 @@
 
       if (info.is_dir) {
         job.status = 'error';
-        job.error = 'No EPUB files found in this folder.';
+        job.error = folderMessage(info);
       } else if (!info.is_epub) {
         job.status = 'error';
         job.error = "I'm no EPUB yet!";
@@ -222,6 +222,19 @@
       return job.error;
     }
     return formatBytes(job.sizeBytes);
+  }
+
+  function folderMessage(info: PathInfo): string {
+    switch (info.notice) {
+      case 'unpacked_epub':
+        return 'This is an unpacked EPUB folder. Export it as an .epub file first, then drop the file.';
+      case 'only_shrunk':
+        return 'This folder only contains copies ShrinkPub already made. Drop the original books instead.';
+      case 'truncated':
+        return 'This folder is too large to scan completely. Some books were left out.';
+      default:
+        return 'No EPUB files found in this folder.';
+    }
   }
 
   function handleWindowClose() {
