@@ -7,10 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use shrinkpub_core::{has_epub_extension, shrink_epub, Quality};
+use shrinkpub_core::{has_epub_extension, scan_folder_for_epubs, shrink_epub, Quality};
 use tauri::Emitter;
 
-use crate::models::{PathInfo, ShrinkOutcome, ShrinkProgress, SystemColors};
+use crate::models::{PathInfo, PathInspection, ShrinkOutcome, ShrinkProgress, SystemColors};
 
 /// Event carrying [`ShrinkProgress`] payloads while a job runs. Mirrored as
 /// the same constant in `src/lib/tauri.ts`.
@@ -21,27 +21,77 @@ pub const SHRINK_PROGRESS_EVENT: &str = "shrinkpub://shrink-progress";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
 
 /// Describe a set of dropped/picked paths so the UI can build its file rows
-/// (name, size, and whether it even looks like an EPUB) in one round-trip.
+/// in one round-trip. Folders expand to the EPUBs inside them; unrelated
+/// folder contents are ignored. Empty or unreadable folders come back as one
+/// explanatory row instead of disappearing silently.
 #[tauri::command]
-pub fn inspect_paths(paths: Vec<String>) -> Vec<PathInfo> {
-    paths
-        .into_iter()
-        .map(|raw| {
-            let path = Path::new(&raw);
-            let metadata = std::fs::metadata(path).ok();
-            let is_dir = metadata.as_ref().is_some_and(|m| m.is_dir());
-            PathInfo {
-                name: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| raw.clone()),
-                size_bytes: metadata.as_ref().map_or(0, |m| m.len()),
-                is_dir,
-                is_epub: !is_dir && has_epub_extension(path),
-                path: raw,
+pub async fn inspect_paths(paths: Vec<String>) -> Result<PathInspection, String> {
+    let inspection = tauri::async_runtime::spawn_blocking(move || inspect_input_paths(paths))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(inspection)
+}
+
+fn inspect_input_paths(paths: Vec<String>) -> PathInspection {
+    let mut inspection = PathInspection {
+        paths: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    for raw in paths {
+        let path = PathBuf::from(raw);
+        let is_dir = std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir());
+        if !is_dir {
+            inspection.paths.push(path_info(&path, false, None));
+            continue;
+        }
+
+        match scan_folder_for_epubs(&path) {
+            Ok(scan) => {
+                if scan.truncated {
+                    inspection.warnings.push(format!(
+                        "Scanning {} reached its safety limit; some books were skipped.",
+                        path.display()
+                    ));
+                }
+                if scan.epubs.is_empty() {
+                    inspection.paths.push(path_info(
+                        &path,
+                        true,
+                        Some("No EPUB files in this folder.".to_string()),
+                    ));
+                } else {
+                    inspection
+                        .paths
+                        .extend(scan.epubs.iter().map(|book| path_info(book, false, None)));
+                }
             }
-        })
-        .collect()
+            Err(error) => {
+                inspection.paths.push(path_info(
+                    &path,
+                    true,
+                    Some(format!("Could not scan this folder: {error}")),
+                ));
+            }
+        }
+    }
+
+    inspection
+}
+
+fn path_info(path: &Path, is_dir: bool, error: Option<String>) -> PathInfo {
+    let metadata = std::fs::metadata(path).ok();
+    PathInfo {
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+        size_bytes: metadata.as_ref().map_or(0, |metadata| metadata.len()),
+        is_dir,
+        is_epub: !is_dir && has_epub_extension(path),
+        error,
+        path: path.to_string_lossy().into_owned(),
+    }
 }
 
 /// Shrink one EPUB at the given quality tier. Runs on a blocking thread so

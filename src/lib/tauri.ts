@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
-  PathInfo,
+  PathInspection,
   QualityTier,
   ShrinkOutcome,
   ShrinkProgress,
@@ -13,7 +13,7 @@ const SHRINK_PROGRESS_EVENT = 'shrinkpub://shrink-progress';
 
 /** Typed wrapper around the Rust commands — one static method per command. */
 export class TauriService {
-  static async inspectPaths(paths: string[]): Promise<PathInfo[]> {
+  static async inspectPaths(paths: string[]): Promise<PathInspection> {
     return await invoke('inspect_paths', { paths });
   }
 

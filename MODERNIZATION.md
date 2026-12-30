@@ -128,7 +128,7 @@ worth carrying over is the product contract in §1 (plus the icons' spirit).
 
 ```
 crates/shrinkpub-core/  Pure-Rust engine: EPUB in → EPUB out. No Tauri types.
-crates/shrinkpub-cli/   `shrinkpub` binary: batch-shrink from the terminal.
+crates/shrinkpub-cli/   `shrinkpub` binary: batch-shrink files or folder trees.
 src-tauri/              Thin Tauri shell: commands + drag-drop, progress events.
 src/                    Svelte 5 frontend: drop zone, quality picker, per-file rows.
 ```
@@ -149,8 +149,10 @@ src/                    Svelte 5 frontend: drop zone, quality picker, per-file r
 - **Tauri shell.** One async `shrink_epub` command per file, spawned on a worker
   thread via `spawn_blocking`; progress/log lines stream to the frontend as events
   keyed by file id. File paths come from Tauri's native drag-drop event (real paths,
-  no `File.path` hacks) or an Open dialog. Strict CSP; no fs access exposed to the
-  webview beyond the two commands.
+  no `File.path` hacks) or file/folder Open dialogs. Folders are scanned
+  recursively in the core with symlinked directories excluded, generated
+  `(shrunk)` outputs skipped, and scan count/depth caps. Strict CSP; no fs
+  access exposed to the webview beyond the commands.
 - **Frontend.** Svelte 5 (runes), system7-ui components for the chrome, list,
   progress and quality select; the same drop-first interaction as the old app.
   Files process concurrently in Rust, with per-file progress bars, resulting sizes,

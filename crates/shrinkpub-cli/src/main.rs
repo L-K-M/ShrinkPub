@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use shrinkpub_core::{shrink_epub, Quality, ShrinkReport};
+use shrinkpub_core::{scan_folder_for_epubs, shrink_epub, Quality, ShrinkReport};
 
 #[derive(Parser)]
 #[command(
@@ -18,7 +18,7 @@ use shrinkpub_core::{shrink_epub, Quality, ShrinkReport};
     after_help = "Each input gets a \"<name> (shrunk).epub\" sibling; originals are never touched."
 )]
 struct Args {
-    /// EPUB files to shrink.
+    /// EPUB files or folders to shrink; folders are scanned recursively.
     #[arg(required = true, value_name = "EPUB")]
     files: Vec<PathBuf>,
 
@@ -45,7 +45,8 @@ fn main() -> ExitCode {
     let args = Args::parse();
 
     let mut failures = 0;
-    for file in &args.files {
+    let files = expand_inputs(&args.files, &mut failures);
+    for file in &files {
         let result = shrink_epub(file, args.quality, |progress| {
             if args.verbose {
                 eprintln!(
@@ -70,6 +71,41 @@ fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Turn explicit inputs into EPUB file inputs. Folders are scanned
+/// recursively; unrelated files inside them are ignored, while explicit
+/// non-EPUB paths still reach the engine and fail there as before.
+fn expand_inputs(inputs: &[PathBuf], failures: &mut usize) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for input in inputs {
+        let is_dir = std::fs::metadata(input).is_ok_and(|metadata| metadata.is_dir());
+        if !is_dir {
+            files.push(input.clone());
+            continue;
+        }
+
+        match scan_folder_for_epubs(input) {
+            Ok(scan) if scan.epubs.is_empty() => {
+                eprintln!("error: {} contains no EPUB files", input.display());
+                *failures += 1;
+            }
+            Ok(scan) => {
+                if scan.truncated {
+                    eprintln!(
+                        "warning: scan of {} reached its safety limit; some EPUBs were skipped",
+                        input.display()
+                    );
+                }
+                files.extend(scan.epubs);
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                *failures += 1;
+            }
+        }
+    }
+    files
 }
 
 fn summarize(input: &std::path::Path, report: &ShrinkReport) -> String {

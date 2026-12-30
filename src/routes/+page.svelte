@@ -7,6 +7,7 @@
     ArchiveFileIcon,
     Button,
     Dropdown,
+    FolderIcon,
     ModalDialog,
     Notification,
     ProgressBar,
@@ -120,18 +121,28 @@
     await addPaths(Array.isArray(selected) ? selected : [selected]);
   }
 
+  async function chooseFolder() {
+    const selected = await open({ directory: true, multiple: true });
+    if (!selected) return;
+    await addPaths(Array.isArray(selected) ? selected : [selected]);
+  }
+
   async function addPaths(paths: string[]) {
     if (paths.length === 0) return;
 
-    let infos;
+    let inspection;
     try {
-      infos = await TauriService.inspectPaths(paths);
+      inspection = await TauriService.inspectPaths(paths);
     } catch (error) {
       notifications.add(error instanceof Error ? error.message : String(error), 'error');
       return;
     }
 
-    for (const info of infos) {
+    for (const warning of inspection.warnings) {
+      notifications.add(warning, 'info');
+    }
+
+    for (const info of inspection.paths) {
       // Skip files that are already in the list and not finished.
       const active = jobs.some(
         (job) => job.path === info.path && job.status === 'working'
@@ -144,16 +155,20 @@
         name: info.name,
         sizeBytes: info.size_bytes,
         quality: defaultQuality,
-        shrinkable: !info.is_dir && info.is_epub,
+        shrinkable: !info.is_dir && info.is_epub && !info.error,
+        isFolder: info.is_dir,
         status: 'working',
         progress: null,
         outcome: null,
         error: null
       };
 
-      if (info.is_dir) {
+      if (info.error) {
         job.status = 'error';
-        job.error = 'Folders are not supported — drop .epub files.';
+        job.error = info.error;
+      } else if (info.is_dir) {
+        job.status = 'error';
+        job.error = 'No EPUB files in this folder.';
       } else if (!info.is_epub) {
         job.status = 'error';
         job.error = "I'm no EPUB yet!";
@@ -261,14 +276,23 @@
         <div class="empty-state">
           <div class="arrow" aria-hidden="true">⇩</div>
           <p class="headline">Bring out your EPUBs!</p>
-          <p class="subline">Drop .epub files anywhere in this window, or</p>
-          <Button onclick={chooseFiles}>Choose Files…</Button>
+          <p class="subline">Drop EPUB files or folders anywhere in this window, or</p>
+          <div class="empty-actions">
+            <Button onclick={chooseFiles}>Choose Files…</Button>
+            <Button onclick={chooseFolder}>Choose Folder…</Button>
+          </div>
         </div>
       {:else}
         <ul class="file-list">
           {#each jobs as job (job.id)}
             <li class="file-row" class:failed={job.status === 'error'}>
-              <span class="file-icon"><ArchiveFileIcon size={28} alt="" /></span>
+              <span class="file-icon">
+                {#if job.isFolder}
+                  <FolderIcon size={28} alt="" />
+                {:else}
+                  <ArchiveFileIcon size={28} alt="" />
+                {/if}
+              </span>
               <span class="texts">
                 <span class="file-name" title={job.path}>{job.name}</span>
                 {#if job.status === 'working'}
@@ -310,6 +334,7 @@
         </ul>
         <div class="list-actions">
           <Button onclick={chooseFiles}>Add Files…</Button>
+          <Button onclick={chooseFolder}>Add Folder…</Button>
           <Button onclick={clearFinished} disabled={jobs.every((job) => job.status === 'working')}>
             Clear Finished
           </Button>
@@ -399,6 +424,11 @@
     margin: 0 0 8px;
     font-size: 18px;
     opacity: 0.75;
+  }
+
+  .empty-actions {
+    display: flex;
+    gap: 10px;
   }
 
   .file-list {

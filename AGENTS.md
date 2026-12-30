@@ -6,11 +6,12 @@ the architecture shifts).
 
 ## Product Direction
 
-ShrinkPub makes EPUB files smaller. Drop `.epub` files onto the window (or pick
-them with the file dialog) and each gets a `Book (shrunk).epub` sibling next to
-the original. Books start at the default quality tier (set in the Settings
-panel); every row has its own quality selector, and changing it shrinks that
-book again at the new tier. The tool is deliberately boring and safe:
+ShrinkPub makes EPUB files smaller. Drop `.epub` files or folders onto the
+window (or pick them with the file/folder dialogs) and each book gets a
+`Book (shrunk).epub` sibling next to the original. Books start at the default
+quality tier (set in the Settings panel); every row has its own quality
+selector, and changing it shrinks that book again at the new tier. The tool is
+deliberately boring and safe:
 
 - The original file is never modified or deleted.
 - An existing file is never overwritten (collision-suffixed output names).
@@ -63,20 +64,27 @@ write error the partial file is deleted instead.
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.
 - `ShrinkReport { output_path, input_bytes, output_bytes, images_recompressed, images_kept, entries_total }`
 - `has_epub_extension(path)` — cheap pre-filter for drag-and-drop.
+- `scan_folder_for_epubs(path)` — recursive folder scan that ignores non-EPUB
+  folder contents, skips ShrinkPub output names, does not follow symlinked
+  directories, and reports truncation at its safety limits.
 - Module map: `lib.rs` (pipeline + errors), `quality.rs` (tiers),
-  `image_codec.rs` (JPEG re-encode, PNG quantization via imagequant+lodepng).
+  `image_codec.rs` (JPEG re-encode, PNG quantization via imagequant+lodepng),
+  `scan.rs` (bounded recursive folder scan).
 
 ## CLI Contract (`crates/shrinkpub-cli`)
 
-`shrinkpub [--quality <tier>] [--verbose] <EPUB>...` — shrinks each file,
-prints one summary line per book. Exit codes: `0` all succeeded, `1` at least
-one file failed, `2` bad arguments (clap).
+`shrinkpub [--quality <tier>] [--verbose] <EPUB-or-folder>...` — shrinks each
+file, expanding folders recursively, and prints one summary line per book.
+Exit codes: `0` all succeeded, `1` at least one file failed, `2` bad
+arguments (clap).
 
 ## Desktop App Contract (`src-tauri` + `src`)
 
 Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
-- `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — name/size/is_dir/is_epub
-  for dropped or picked paths.
+- `inspect_paths(paths: Vec<String>) -> PathInspection` — expanded
+  name/size/is_dir/is_epub entries for dropped or picked paths, plus scan
+  warnings. Folders become their recursive EPUB contents; empty or unreadable
+  folders return an explanatory `PathInfo` error row.
 - `shrink_epub_file(job_id, path, quality) -> ShrinkOutcome` — runs the engine
   on a blocking thread; several jobs may run concurrently.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.

@@ -21,8 +21,10 @@
 
 mod image_codec;
 mod quality;
+mod scan;
 
 pub use quality::Quality;
+pub use scan::{scan_folder_for_epubs, FolderScan};
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};

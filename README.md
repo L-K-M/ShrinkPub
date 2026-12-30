@@ -4,10 +4,10 @@
 > LLM disclosure: This codebase was written with substantial help from large language models: AI coding agents working from the [`AGENTS.md`](AGENTS.md) brief in this repo.
 
 ShrinkPub is a Tauri desktop app that makes EPUB files smaller: drop your books
-into the window, pick a quality tier, and each one gets a recompressed
-`Book (shrunk).epub` sibling. Originals are never modified, images are only
-replaced when the recompressed version is actually smaller, and nothing is ever
-left behind on disk — the whole book is repacked in memory.
+or book folders into the window, pick a quality tier, and each one gets a
+recompressed `Book (shrunk).epub` sibling. Originals are never modified,
+images are only replaced when the recompressed version is actually smaller,
+and nothing is ever left behind on disk — the whole book is repacked in memory.
 
 **Latest release:** v<!-- version -->2.0.0<!-- /version --> · [Download](https://github.com/L-K-M/ShrinkPub/releases/latest)
 
@@ -53,6 +53,8 @@ The same engine ships as a CLI for batch use:
 
 ```bash
 cargo run -p shrinkpub-cli -- --quality low Book1.epub Book2.epub
+# Folders are scanned recursively for EPUBs:
+cargo run -p shrinkpub-cli -- --quality low ~/Books
 ```
 
 ## How it shrinks

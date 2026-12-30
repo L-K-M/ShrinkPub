@@ -21,6 +21,18 @@ pub struct PathInfo {
     pub size_bytes: u64,
     pub is_dir: bool,
     pub is_epub: bool,
+    /// User-facing reason this input cannot be shrunk (usually an empty or
+    /// unreadable folder). Normal files and expanded folder contents are null.
+    pub error: Option<String>,
+}
+
+/// Expanded dropped/picked inputs. Folder contents become individual file
+/// entries; non-fatal scan limits are reported separately so the UI can show
+/// them without inventing a fake failing book row.
+#[derive(Serialize, Clone)]
+pub struct PathInspection {
+    pub paths: Vec<PathInfo>,
+    pub warnings: Vec<String>,
 }
 
 /// Per-entry progress of a running shrink job, keyed by the frontend's job id.

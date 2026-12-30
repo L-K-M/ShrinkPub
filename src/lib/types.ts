@@ -14,6 +14,12 @@ export interface PathInfo {
   size_bytes: number;
   is_dir: boolean;
   is_epub: boolean;
+  error: string | null;
+}
+
+export interface PathInspection {
+  paths: PathInfo[];
+  warnings: string[];
 }
 
 export interface ShrinkProgress {
@@ -52,6 +58,7 @@ export interface ShrinkJob {
   quality: QualityTier;
   /** False for rejected drops (folders, non-EPUBs) — no quality dropdown. */
   shrinkable: boolean;
+  isFolder: boolean;
   status: 'working' | 'done' | 'error';
   progress: ShrinkProgress | null;
   outcome: ShrinkOutcome | null;
