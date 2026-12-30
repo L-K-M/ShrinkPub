@@ -6,7 +6,10 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
-use shrinkpub_core::{has_epub_extension, shrink_epub, Progress, Quality, ShrinkError};
+use shrinkpub_core::{
+    has_epub_extension, shrink_epub, shrink_epub_to_fit, FitPhase, FitShrinkOutcome, Progress,
+    Quality, ShrinkError,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -197,6 +200,119 @@ fn shrinks_a_fixture_epub_without_leaving_anything_behind() {
     assert_eq!(
         entry_bytes(&report.output_path, "META-INF/container.xml"),
         CONTAINER_XML.as_bytes()
+    );
+}
+
+#[test]
+fn target_size_uses_the_best_fitting_tier_and_leaves_only_the_final_output() {
+    let measure_dir = tempfile::tempdir().unwrap();
+    let measure_input = standard_fixture(measure_dir.path(), "Measure.epub");
+    let very_high = shrink_epub(&measure_input, Quality::VeryHigh, |_| {}).unwrap();
+    let high = shrink_epub(&measure_input, Quality::High, |_| {}).unwrap();
+    assert!(
+        very_high.output_bytes > high.output_bytes,
+        "the fixture must distinguish the two best tiers"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Fixture.epub");
+    let before = dir_entries(dir.path());
+
+    let outcome = shrink_epub_to_fit(&input, high.output_bytes, |_| {}).unwrap();
+
+    let FitShrinkOutcome::Fit { report, quality } = outcome else {
+        panic!("the measured High size must fit exactly")
+    };
+    assert_eq!(quality, Quality::High);
+    assert_eq!(
+        report.output_bytes, high.output_bytes,
+        "the counting writer must predict the final zip size exactly"
+    );
+    assert!(report.output_bytes <= high.output_bytes);
+
+    let mut expected = before;
+    expected.push(
+        report
+            .output_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    expected.sort();
+    assert_eq!(
+        dir_entries(dir.path()),
+        expected,
+        "measurement passes must not leave trial EPUBs or .part files"
+    );
+}
+
+#[test]
+fn target_size_progress_separates_measurement_from_the_final_write() {
+    let measure_dir = tempfile::tempdir().unwrap();
+    let measure_input = standard_fixture(measure_dir.path(), "Measure.epub");
+    let high = shrink_epub(&measure_input, Quality::High, |_| {}).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Fixture.epub");
+    let mut events = Vec::new();
+
+    let outcome = shrink_epub_to_fit(&input, high.output_bytes, |progress| {
+        events.push((
+            progress.phase,
+            progress.quality,
+            progress.quality_index,
+            progress.quality_count,
+        ));
+    })
+    .unwrap();
+
+    assert!(matches!(outcome, FitShrinkOutcome::Fit { .. }));
+    let first_write = events
+        .iter()
+        .position(|(phase, _, _, _)| *phase == FitPhase::Writing)
+        .expect("the fitting output must report its final write");
+    assert!(
+        first_write > 0,
+        "measurement must be visible before writing"
+    );
+    assert!(
+        events[..first_write]
+            .iter()
+            .all(|(phase, _, _, _)| *phase == FitPhase::Measuring),
+        "measurement passes must not resume after the final write begins"
+    );
+    assert!(events[..first_write]
+        .iter()
+        .any(|(_, quality, _, _)| *quality == Quality::VeryHigh));
+    assert!(events[..first_write]
+        .iter()
+        .any(|(_, quality, _, _)| *quality == Quality::High));
+    assert!(events.iter().all(|(_, _, _, count)| *count == 7));
+    assert_eq!(events[first_write].1, Quality::High);
+}
+
+#[test]
+fn target_size_reports_the_smallest_result_and_writes_nothing_when_it_cannot_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Fixture.epub");
+    let before = dir_entries(dir.path());
+
+    let outcome = shrink_epub_to_fit(&input, 1, |_| {}).unwrap();
+
+    let FitShrinkOutcome::TooLarge {
+        smallest_bytes,
+        quality,
+    } = outcome
+    else {
+        panic!("a one-byte target must not fit")
+    };
+    assert_eq!(quality, Quality::Atrocious);
+    assert!(smallest_bytes > 1);
+    assert_eq!(
+        dir_entries(dir.path()),
+        before,
+        "an impossible target must not write an output or .part file"
     );
 }
 
