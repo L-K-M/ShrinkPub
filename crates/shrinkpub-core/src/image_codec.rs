@@ -30,9 +30,17 @@ pub(crate) fn image_kind(entry_name: &str) -> Option<ImageKind> {
 /// Re-encode `data` at the given tier. Returns `None` whenever the original
 /// bytes should be kept instead: undecodable data, a format that does not
 /// match the entry's extension (a PNG masquerading as `.jpg` would corrupt
-/// the book's manifest media-types if transcoded), or any encode failure.
+/// the book's manifest media-types if transcoded), a truncated file the
+/// decoder would tolerate by filling in the missing end, or any encode failure.
 /// The caller additionally discards results that are not strictly smaller.
 pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Option<Vec<u8>> {
+    // Decoders are deliberately forgiving of cut-off files and return a
+    // partial picture. Re-encoding that would replace a broken original with
+    // a different, valid-looking picture, so incomplete inputs pass through.
+    if !is_complete(kind, data) {
+        return None;
+    }
+
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -60,6 +68,57 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
     match kind {
         ImageKind::Jpeg => encode_jpeg(&img, quality.jpeg_quality()),
         ImageKind::Png => encode_quantized_png(&img, quality.png_quality()),
+    }
+}
+
+/// Whether the encoded stream is structurally complete enough to re-encode:
+/// JPEG has its SOI and EOI markers around the whole stream, PNG walks every
+/// chunk to a zero-length IEND with no bytes after it. Anything unusual is
+/// treated as incomplete and copied through untouched.
+fn is_complete(kind: ImageKind, data: &[u8]) -> bool {
+    match kind {
+        ImageKind::Jpeg => {
+            const SOI: [u8; 2] = [0xFF, 0xD8];
+            const EOI: [u8; 2] = [0xFF, 0xD9];
+            data.len() >= 4 && data.starts_with(&SOI) && data.ends_with(&EOI)
+        }
+        ImageKind::Png => png_is_complete(data),
+    }
+}
+
+fn png_is_complete(data: &[u8]) -> bool {
+    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if !data.starts_with(SIGNATURE) {
+        return false;
+    }
+
+    let mut offset = SIGNATURE.len();
+    let mut saw_ihdr = false;
+    let mut saw_idat = false;
+    loop {
+        let Some(header) = data.get(offset..offset + 8) else {
+            return false;
+        };
+        let length = u32::from_be_bytes(header[0..4].try_into().expect("4 bytes")) as usize;
+        let chunk_type = &header[4..8];
+        let Some(end) = offset
+            .checked_add(12)
+            .and_then(|value| value.checked_add(length))
+        else {
+            return false;
+        };
+        if end > data.len() {
+            return false;
+        }
+
+        if chunk_type == b"IHDR" {
+            saw_ihdr = true;
+        } else if chunk_type == b"IDAT" {
+            saw_idat = true;
+        } else if chunk_type == b"IEND" {
+            return length == 0 && saw_ihdr && saw_idat && end == data.len();
+        }
+        offset = end;
     }
 }
 
