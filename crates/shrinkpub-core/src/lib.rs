@@ -7,7 +7,8 @@
 //!
 //! - **The source file is never touched** and nothing is written anywhere
 //!   except the single output file — no extraction directory, no temp files.
-//!   Everything happens in memory, one entry at a time.
+//!   Everything happens in memory in bounded batches, never by loading the
+//!   whole book at once.
 //! - **A failed shrink leaves no trace**: the partial output is removed on
 //!   error, and because bytes stream into a `<name>.epub.part` sibling that is
 //!   only renamed into place on success, even a killed process can never leave
@@ -27,6 +28,8 @@ pub use quality::Quality;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
@@ -35,6 +38,13 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 /// Images larger than this are passed through without a recompression
 /// attempt, so a pathological entry cannot balloon memory.
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Keep the worker pool bounded even on machines with many cores.
+const MAX_WORKERS: usize = 8;
+
+/// Upper bound on image input bytes held for one parallel batch. It limits
+/// memory without ever depending on how many cores are available.
+const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 const EPUB_MIMETYPE: &str = "application/epub+zip";
 
@@ -92,10 +102,23 @@ pub fn has_epub_extension(path: &Path) -> bool {
 
 /// Shrink `input` at the given tier, writing `<name> (shrunk).epub` (or
 /// `(shrunk 2)`, `(shrunk 3)`, … on collision) next to it. `progress` fires
-/// once per container entry.
+/// once per container entry. Images are recompressed in parallel on a bounded
+/// worker pool; the result is identical for any number of workers.
 pub fn shrink_epub(
     input: &Path,
     quality: Quality,
+    progress: impl FnMut(Progress<'_>),
+) -> Result<ShrinkReport, ShrinkError> {
+    shrink_epub_with_workers(input, quality, default_workers(), progress)
+}
+
+/// [`shrink_epub`] with an explicit upper bound on encoder threads. The
+/// output bytes do not depend on `workers`; a book is processed in bounded
+/// batches so memory stays proportional to the batch, not the whole book.
+pub fn shrink_epub_with_workers(
+    input: &Path,
+    quality: Quality,
+    workers: usize,
     mut progress: impl FnMut(Progress<'_>),
 ) -> Result<ShrinkReport, ShrinkError> {
     let read_err = |source| ShrinkError::Read {
@@ -116,15 +139,21 @@ pub fn shrink_epub(
     validate_epub(&mut archive, input)?;
 
     let output = create_output(input)?;
-    let result =
-        write_shrunk(&mut archive, output.part_file, quality, &mut progress).map_err(|source| {
-            // Never leave a half-written book behind.
-            let _ = fs::remove_file(&output.part_path);
-            ShrinkError::Write {
-                path: output.part_path.clone(),
-                source,
-            }
-        })?;
+    let result = write_shrunk(
+        &mut archive,
+        output.part_file,
+        quality,
+        workers.max(1),
+        &mut progress,
+    )
+    .map_err(|source| {
+        // Never leave a half-written book behind.
+        let _ = fs::remove_file(&output.part_path);
+        ShrinkError::Write {
+            path: output.part_path.clone(),
+            source,
+        }
+    })?;
 
     // Everything streamed into the `.part` sibling; the final name comes into
     // existence only now, complete.
@@ -151,6 +180,13 @@ pub fn shrink_epub(
         images_kept: result.images_kept,
         entries_total: archive.len(),
     })
+}
+
+fn default_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_WORKERS)
 }
 
 /// An EPUB must either declare the OCF mimetype or at least carry the OCF
@@ -235,10 +271,40 @@ struct WriteOutcome {
     images_kept: usize,
 }
 
+enum PlannedEntry {
+    Mimetype {
+        name: String,
+    },
+    Plain {
+        name: String,
+    },
+    Image {
+        name: String,
+        kind: image_codec::ImageKind,
+        original: Vec<u8>,
+    },
+}
+
+impl PlannedEntry {
+    fn name(&self) -> &str {
+        match self {
+            PlannedEntry::Mimetype { name }
+            | PlannedEntry::Plain { name }
+            | PlannedEntry::Image { name, .. } => name,
+        }
+    }
+}
+
+struct ImageJob<'a> {
+    kind: image_codec::ImageKind,
+    data: &'a [u8],
+}
+
 fn write_shrunk<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     out_file: File,
     quality: Quality,
+    workers: usize,
     progress: &mut impl FnMut(Progress<'_>),
 ) -> Result<WriteOutcome, ZipError> {
     let mut writer = ZipWriter::new(BufWriter::new(out_file));
@@ -255,64 +321,153 @@ fn write_shrunk<R: Read + std::io::Seek>(
     writer.write_all(EPUB_MIMETYPE.as_bytes())?;
 
     let total = archive.len();
-    for index in 0..total {
-        let (name, is_image_file) = {
-            let raw = archive.by_index_raw(index)?;
-            let name = raw.name()?.into_owned();
-            let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
-            (name, is_image_file)
-        };
-        progress(Progress {
-            index,
-            total,
-            entry_name: &name,
-        });
+    let batch_limit = workers.max(1);
+    let mut index = 0;
+    while index < total {
+        let batch_start = index;
+        let mut batch: Vec<PlannedEntry> = Vec::new();
+        let mut batch_bytes = 0usize;
 
-        if name == "mimetype" {
-            continue; // already written, canonically
-        }
-        if !is_image_file {
-            let raw = archive.by_index_raw(index)?;
-            writer.raw_copy_file(raw)?;
-            continue;
-        }
+        while index < total && batch.len() < batch_limit {
+            let (name, is_image_file, declared_size) = {
+                let raw = archive.by_index_raw(index)?;
+                let name = raw.name()?.into_owned();
+                let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
+                (name, is_image_file, raw.size())
+            };
 
-        match read_entry(archive, index) {
-            Some(original) => {
-                let kind = image_codec::image_kind(&name).expect("checked above");
-                let smaller = image_codec::recompress(kind, &original, quality)
-                    .filter(|re| re.len() < original.len());
-                match smaller {
-                    Some(recompressed) => {
-                        // Already-compressed payload: deflating again wastes
-                        // CPU for ~0 gain, so store it.
-                        writer.start_file(
-                            &*name,
-                            SimpleFileOptions::default()
-                                .compression_method(CompressionMethod::Stored),
-                        )?;
-                        writer.write_all(&recompressed)?;
-                        outcome.images_recompressed += 1;
+            if is_image_file
+                && !batch.is_empty()
+                && batch_bytes.saturating_add(declared_size as usize) > MAX_BATCH_BYTES
+            {
+                break;
+            }
+
+            if name == "mimetype" {
+                batch.push(PlannedEntry::Mimetype { name });
+            } else if is_image_file {
+                match read_entry(archive, index) {
+                    Some(original) => {
+                        batch_bytes = batch_bytes.saturating_add(original.len());
+                        let kind = image_codec::image_kind(&name).expect("checked above");
+                        batch.push(PlannedEntry::Image {
+                            name,
+                            kind,
+                            original,
+                        });
                     }
-                    None => {
-                        let raw = archive.by_index_raw(index)?;
-                        writer.raw_copy_file(raw)?;
-                        outcome.images_kept += 1;
+                    // Unreadable or oversized images are copied raw on write.
+                    None => batch.push(PlannedEntry::Plain { name }),
+                }
+            } else {
+                batch.push(PlannedEntry::Plain { name });
+            }
+            index += 1;
+        }
+
+        // Recompress this batch's images in parallel, keeping results aligned
+        // with the batch's file order. Non-image entries are copied on write.
+        let jobs: Vec<ImageJob<'_>> = batch
+            .iter()
+            .filter_map(|entry| match entry {
+                PlannedEntry::Image { kind, original, .. } => Some(ImageJob {
+                    kind: *kind,
+                    data: original,
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut recompressed = recompress_images(&jobs, quality, workers).into_iter();
+
+        for (offset, entry) in batch.into_iter().enumerate() {
+            let entry_index = batch_start + offset;
+            let name = entry.name().to_owned();
+            progress(Progress {
+                index: entry_index,
+                total,
+                entry_name: &name,
+            });
+
+            match entry {
+                PlannedEntry::Mimetype { .. } => continue, // already written, canonically
+                PlannedEntry::Plain { .. } => {
+                    let raw = archive.by_index_raw(entry_index)?;
+                    writer.raw_copy_file(raw)?;
+                }
+                PlannedEntry::Image { original, .. } => {
+                    let re = recompressed.next().expect("one result per image");
+                    let smaller = re.filter(|bytes| bytes.len() < original.len());
+                    match smaller {
+                        Some(recompressed) => {
+                            // Already-compressed payload: deflating again wastes
+                            // CPU for ~0 gain, so store it.
+                            writer.start_file(
+                                &*name,
+                                SimpleFileOptions::default()
+                                    .compression_method(CompressionMethod::Stored),
+                            )?;
+                            writer.write_all(&recompressed)?;
+                            outcome.images_recompressed += 1;
+                        }
+                        None => {
+                            let raw = archive.by_index_raw(entry_index)?;
+                            writer.raw_copy_file(raw)?;
+                            outcome.images_kept += 1;
+                        }
                     }
                 }
-            }
-            // Unreadable (e.g. unsupported compression method) or oversized:
-            // pass the raw bytes through untouched.
-            None => {
-                let raw = archive.by_index_raw(index)?;
-                writer.raw_copy_file(raw)?;
-                outcome.images_kept += 1;
             }
         }
     }
 
     writer.finish()?.flush()?;
     Ok(outcome)
+}
+
+fn recompress_images(
+    jobs: &[ImageJob<'_>],
+    quality: Quality,
+    workers: usize,
+) -> Vec<Option<Vec<u8>>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = workers.max(1).min(jobs.len());
+    if worker_count == 1 {
+        return jobs
+            .iter()
+            .map(|job| image_codec::recompress(job.kind, job.data, quality))
+            .collect();
+    }
+
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let next = &next;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = jobs.get(index) else {
+                    break;
+                };
+                let result = image_codec::recompress(job.kind, job.data, quality);
+                if sender.send((index, result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(sender);
+
+        let mut results: Vec<Option<Option<Vec<u8>>>> = (0..jobs.len()).map(|_| None).collect();
+        while let Ok((index, result)) = receiver.recv() {
+            results[index] = Some(result);
+        }
+        results
+            .into_iter()
+            .map(|slot| slot.expect("every job sends one result"))
+            .collect()
+    })
 }
 
 fn read_entry<R: Read + std::io::Seek>(

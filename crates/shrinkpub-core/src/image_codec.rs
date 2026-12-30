@@ -64,13 +64,21 @@ pub(crate) fn recompress(kind: ImageKind, data: &[u8], quality: Quality) -> Opti
 }
 
 fn encode_jpeg(img: &DynamicImage, jpeg_quality: u8) -> Option<Vec<u8>> {
-    // JPEG has no alpha; to_rgb8 drops it (EPUB JPEGs never carry meaningful
-    // alpha anyway). Re-encoding also strips metadata, which is intended.
-    let rgb = img.to_rgb8();
+    // JPEG has no alpha; the encoder ignores it when given RGBA/LA pixels.
+    // Borrow the decoded pixel buffer directly when possible instead of
+    // cloning a whole RGB image per worker. Re-encoding strips metadata.
     let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, jpeg_quality)
-        .encode_image(&rgb)
-        .ok()?;
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, jpeg_quality);
+    match img {
+        DynamicImage::ImageLuma8(pixels) => encoder.encode_image(pixels).ok()?,
+        DynamicImage::ImageLumaA8(pixels) => encoder.encode_image(pixels).ok()?,
+        DynamicImage::ImageRgb8(pixels) => encoder.encode_image(pixels).ok()?,
+        DynamicImage::ImageRgba8(pixels) => encoder.encode_image(pixels).ok()?,
+        _ => {
+            let rgb = img.to_rgb8();
+            encoder.encode_image(&rgb).ok()?;
+        }
+    }
     Some(out)
 }
 

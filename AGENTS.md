@@ -58,6 +58,7 @@ write error the partial file is deleted instead.
 ## Core API (`shrinkpub-core`)
 
 - `shrink_epub(input: &Path, quality: Quality, progress: impl FnMut(Progress)) -> Result<ShrinkReport, ShrinkError>`
+- `shrink_epub_with_workers(input, quality, workers, progress)` — same result for any worker count; images in a bounded batch are re-encoded on a worker pool, output stays in entry order.
 - `Quality` — 7 tiers (`veryhigh` … `atrocious`), each mapping to a JPEG
   quality, an imagequant (min, max) range, and an optional max width
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.
