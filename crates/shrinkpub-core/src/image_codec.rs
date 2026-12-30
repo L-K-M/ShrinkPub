@@ -123,15 +123,15 @@ fn encode_quantized_png(img: &DynamicImage, quality: Quality) -> Option<Vec<u8>>
     }
 
     match best {
-        Some((palette, indexed, score)) if acceptable_score(score) => {
+        Some((palette, indexed, score)) if acceptable_score(score, quality) => {
             encode_palette(&palette, &indexed, width, height)
         }
         _ => None,
     }
 }
 
-fn acceptable_score(score: f32) -> bool {
-    score >= crate::quality::PNG_MIN_SSIM
+fn acceptable_score(score: f32, quality: Quality) -> bool {
+    score >= quality.png_ssim_floor()
 }
 
 /// Mean SSIM of brightness over non-overlapping 8x8 windows, matching the
@@ -416,9 +416,42 @@ mod tests {
         let palette = [imagequant::RGBA::new(128, 128, 128, 255)];
         let indexed = vec![0u8; 32 * 32];
         let score = mean_ssim(&img, &palette, &indexed);
-        assert!(score < crate::quality::PNG_MIN_SSIM, "score {score}");
-        assert!(!acceptable_score(score));
-        assert!(acceptable_score(crate::quality::PNG_MIN_SSIM));
+        assert!(score < Quality::Medium.png_ssim_floor(), "score {score}");
+        assert!(!acceptable_score(score, Quality::Medium));
+        assert!(acceptable_score(score + 1.0, Quality::Medium));
+    }
+
+    #[test]
+    fn picture_between_tier_floors_is_kept_at_very_high_and_replaced_at_medium() {
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_fn(256, 256, |x, y| {
+            let x = f64::from(x);
+            let y = f64::from(y);
+            image::Rgb([
+                ((x * 0.13).sin() * 127.0 + 128.0) as u8,
+                ((y * 0.17).cos() * 127.0 + 128.0) as u8,
+                (((x + y) * 0.11).sin() * 127.0 + 128.0) as u8,
+            ])
+        }));
+        let input = png_bytes(&img);
+        let before = img.to_rgba8();
+        let pixels: Vec<imagequant::RGBA> = before
+            .pixels()
+            .map(|p| imagequant::RGBA::new(p[0], p[1], p[2], p[3]))
+            .collect();
+        let (palette, indexed) = quantize(&pixels, 256, 256, 0, 100, 0.25, 256).unwrap();
+        let score = mean_ssim(&before, &palette, &indexed);
+        assert!(
+            score >= Quality::High.png_ssim_floor() && score < Quality::VeryHigh.png_ssim_floor(),
+            "score {score} should sit between the High and Very High floors"
+        );
+        assert!(
+            recompress(ImageKind::Png, &input, Quality::VeryHigh).is_none(),
+            "Very High should keep the original below its floor"
+        );
+        assert!(
+            recompress(ImageKind::Png, &input, Quality::Medium).is_some(),
+            "Medium should replace it above its floor"
+        );
     }
 
     #[test]
