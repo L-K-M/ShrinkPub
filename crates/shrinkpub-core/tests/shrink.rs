@@ -472,6 +472,27 @@ fn cancellation_removes_the_partial_output_and_keeps_the_original() {
 }
 
 #[test]
+fn cancellation_on_the_last_entry_still_removes_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let cancel = AtomicBool::new(false);
+
+    let result = shrink_epub_cancellable(
+        &input,
+        Quality::Medium,
+        |progress| {
+            if progress.index + 1 == progress.total {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+        &cancel,
+    );
+
+    assert!(matches!(result, Err(ShrinkError::Cancelled)));
+    assert_eq!(dir_entries(dir.path()), vec!["Book.epub"]);
+}
+
+#[test]
 fn cancellation_before_start_creates_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let input = standard_fixture(dir.path(), "Book.epub");

@@ -86,7 +86,10 @@ Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
   again while its older run unwinds; the run registers a cancellation flag in
   the managed `JobRegistry`.
 - `cancel_shrink(job_id) -> bool` — sets that run's flag so the engine stops
-  between entries and removes its partial output.
+  between entries (also just before finishing the archive) and removes its
+  partial output. A working row shows `Stopping…` until the engine returns,
+  then `Stopped` with a `Shrink` button; each working row also has its own
+  `Cancel` button beside the trash.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.
 - `updates::check_self_update` / `updates::open_release_url` — the family's
   drop-in GitHub release notice (see below).
