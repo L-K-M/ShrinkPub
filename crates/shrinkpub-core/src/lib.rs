@@ -27,6 +27,7 @@ pub use quality::Quality;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
@@ -81,6 +82,8 @@ pub enum ShrinkError {
         #[source]
         source: ZipError,
     },
+    #[error("shrink was cancelled")]
+    Cancelled,
 }
 
 /// True when `path` has the `.epub` extension (any case). Cheap pre-filter
@@ -96,8 +99,24 @@ pub fn has_epub_extension(path: &Path) -> bool {
 pub fn shrink_epub(
     input: &Path,
     quality: Quality,
-    mut progress: impl FnMut(Progress<'_>),
+    progress: impl FnMut(Progress<'_>),
 ) -> Result<ShrinkReport, ShrinkError> {
+    let cancel = AtomicBool::new(false);
+    shrink_epub_cancellable(input, quality, progress, &cancel)
+}
+
+/// Like [`shrink_epub`], but stops between container entries once `cancel` is
+/// set. A cancelled shrink removes its partial output and returns
+/// [`ShrinkError::Cancelled`], leaving the source and directory untouched.
+pub fn shrink_epub_cancellable(
+    input: &Path,
+    quality: Quality,
+    mut progress: impl FnMut(Progress<'_>),
+    cancel: &AtomicBool,
+) -> Result<ShrinkReport, ShrinkError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ShrinkError::Cancelled);
+    }
     let read_err = |source| ShrinkError::Read {
         path: input.to_path_buf(),
         source,
@@ -116,15 +135,24 @@ pub fn shrink_epub(
     validate_epub(&mut archive, input)?;
 
     let output = create_output(input)?;
-    let result =
-        write_shrunk(&mut archive, output.part_file, quality, &mut progress).map_err(|source| {
-            // Never leave a half-written book behind.
-            let _ = fs::remove_file(&output.part_path);
-            ShrinkError::Write {
+    let result = write_shrunk(
+        &mut archive,
+        output.part_file,
+        quality,
+        &mut progress,
+        cancel,
+    )
+    .map_err(|abort| {
+        // Never leave a half-written book behind.
+        let _ = fs::remove_file(&output.part_path);
+        match abort {
+            WriteAbort::Zip(source) => ShrinkError::Write {
                 path: output.part_path.clone(),
                 source,
-            }
-        })?;
+            },
+            WriteAbort::Cancelled => ShrinkError::Cancelled,
+        }
+    })?;
 
     // Everything streamed into the `.part` sibling; the final name comes into
     // existence only now, complete.
@@ -235,12 +263,30 @@ struct WriteOutcome {
     images_kept: usize,
 }
 
+enum WriteAbort {
+    Zip(ZipError),
+    Cancelled,
+}
+
+impl From<ZipError> for WriteAbort {
+    fn from(error: ZipError) -> Self {
+        WriteAbort::Zip(error)
+    }
+}
+
+impl From<std::io::Error> for WriteAbort {
+    fn from(error: std::io::Error) -> Self {
+        WriteAbort::Zip(ZipError::Io(error))
+    }
+}
+
 fn write_shrunk<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     out_file: File,
     quality: Quality,
     progress: &mut impl FnMut(Progress<'_>),
-) -> Result<WriteOutcome, ZipError> {
+    cancel: &AtomicBool,
+) -> Result<WriteOutcome, WriteAbort> {
     let mut writer = ZipWriter::new(BufWriter::new(out_file));
     let mut outcome = WriteOutcome {
         images_recompressed: 0,
@@ -256,6 +302,9 @@ fn write_shrunk<R: Read + std::io::Seek>(
 
     let total = archive.len();
     for index in 0..total {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(WriteAbort::Cancelled);
+        }
         let (name, is_image_file) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
@@ -267,6 +316,9 @@ fn write_shrunk<R: Read + std::io::Seek>(
             total,
             entry_name: &name,
         });
+        if cancel.load(Ordering::Relaxed) {
+            return Err(WriteAbort::Cancelled);
+        }
 
         if name == "mimetype" {
             continue; // already written, canonically
@@ -311,6 +363,9 @@ fn write_shrunk<R: Read + std::io::Seek>(
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(WriteAbort::Cancelled);
+    }
     writer.finish()?.flush()?;
     Ok(outcome)
 }

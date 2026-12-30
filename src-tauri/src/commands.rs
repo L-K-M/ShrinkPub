@@ -4,11 +4,14 @@
 //! crate on a blocking thread, stream progress back as events, and stringify
 //! errors at the boundary (`Result<T, String>`), matching the sibling apps.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use shrinkpub_core::{has_epub_extension, shrink_epub, Quality};
-use tauri::Emitter;
+use shrinkpub_core::{has_epub_extension, shrink_epub_cancellable, Quality};
+use tauri::{Emitter, State};
 
 use crate::models::{PathInfo, ShrinkOutcome, ShrinkProgress, SystemColors};
 
@@ -44,12 +47,53 @@ pub fn inspect_paths(paths: Vec<String>) -> Vec<PathInfo> {
         .collect()
 }
 
+/// Cancellation flags for jobs currently running in the engine, keyed by the
+/// frontend's job id. Removing a row or pressing Stop sets a flag so the
+/// blocking worker stops between entries and cleans up its `.part` file.
+#[derive(Default)]
+pub struct JobRegistry {
+    jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl JobRegistry {
+    fn register(&self, job_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(job_id.to_string(), flag.clone());
+        flag
+    }
+
+    fn unregister(&self, job_id: &str) {
+        self.jobs.lock().unwrap().remove(job_id);
+    }
+
+    fn cancel(&self, job_id: &str) -> bool {
+        match self.jobs.lock().unwrap().get(job_id) {
+            Some(flag) => {
+                flag.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Ask a running shrink job to stop. Returns true when a job with that id was
+/// still active.
+#[tauri::command]
+pub fn cancel_shrink(state: State<'_, JobRegistry>, job_id: String) -> bool {
+    state.cancel(&job_id)
+}
+
 /// Shrink one EPUB at the given quality tier. Runs on a blocking thread so
 /// several files can crunch in parallel while the UI stays live; per-entry
 /// progress is emitted as [`SHRINK_PROGRESS_EVENT`] tagged with `job_id`.
 #[tauri::command]
 pub async fn shrink_epub_file(
     app: tauri::AppHandle,
+    state: State<'_, JobRegistry>,
     job_id: String,
     path: String,
     quality: String,
@@ -57,25 +101,32 @@ pub async fn shrink_epub_file(
     let tier =
         Quality::from_id(&quality).ok_or_else(|| format!("Unknown quality tier \"{quality}\""))?;
     let input = PathBuf::from(&path);
+    let cancel = state.register(&job_id);
+    let worker_job_id = job_id.clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let joined = tauri::async_runtime::spawn_blocking(move || {
         let mut last_emit: Option<Instant> = None;
-        let report = shrink_epub(&input, tier, |progress| {
-            let is_edge = progress.index == 0 || progress.index + 1 == progress.total;
-            if is_edge || last_emit.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL) {
-                last_emit = Some(Instant::now());
-                let _ = app.emit_to(
-                    "main",
-                    SHRINK_PROGRESS_EVENT,
-                    ShrinkProgress {
-                        job_id: job_id.clone(),
-                        index: progress.index,
-                        total: progress.total,
-                        entry_name: progress.entry_name.to_string(),
-                    },
-                );
-            }
-        })
+        let report = shrink_epub_cancellable(
+            &input,
+            tier,
+            |progress| {
+                let is_edge = progress.index == 0 || progress.index + 1 == progress.total;
+                if is_edge || last_emit.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL) {
+                    last_emit = Some(Instant::now());
+                    let _ = app.emit_to(
+                        "main",
+                        SHRINK_PROGRESS_EVENT,
+                        ShrinkProgress {
+                            job_id: worker_job_id.clone(),
+                            index: progress.index,
+                            total: progress.total,
+                            entry_name: progress.entry_name.to_string(),
+                        },
+                    );
+                }
+            },
+            &cancel,
+        )
         .map_err(|error| error.to_string())?;
 
         Ok(ShrinkOutcome {
@@ -87,8 +138,10 @@ pub async fn shrink_epub_file(
             entries_total: report.entries_total,
         })
     })
-    .await
-    .map_err(|error| error.to_string())?
+    .await;
+
+    state.unregister(&job_id);
+    joined.map_err(|error| error.to_string())?
 }
 
 /// OS accent/highlight colors for system7-ui window theming.

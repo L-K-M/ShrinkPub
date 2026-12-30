@@ -31,6 +31,9 @@
     { value: 'atrocious', label: 'Atrocious' }
   ];
   const QUALITY_STORAGE_KEY = 'shrinkpub.quality';
+  // Large drops wait in a short queue instead of starting one blocking job per
+  // book at once; two books keep the CPU busy without starving the window.
+  const MAX_CONCURRENT_JOBS = 2;
 
   const appWindow = getCurrentWindow();
   const windowManager = new WindowManager();
@@ -50,6 +53,12 @@
       .reduce((sum, job) => sum + Math.max(0, job.outcome!.input_bytes - job.outcome!.output_bytes), 0)
   );
   const doneCount = $derived(jobs.filter((job) => job.status === 'done').length);
+  const hasActiveJobs = $derived(
+    jobs.some((job) => job.status === 'working' || job.status === 'queued')
+  );
+  const hasFinishedJobs = $derived(
+    jobs.some((job) => job.status !== 'working' && job.status !== 'queued')
+  );
 
   onMount(() => {
     loadPersistedQuality();
@@ -131,10 +140,12 @@
       return;
     }
 
+    let queuedAny = false;
     for (const info of infos) {
-      // Skip files that are already in the list and not finished.
+      // Skip files that are already queued or running.
       const active = jobs.some(
-        (job) => job.path === info.path && job.status === 'working'
+        (job) =>
+          job.path === info.path && (job.status === 'working' || job.status === 'queued')
       );
       if (active) continue;
 
@@ -145,7 +156,7 @@
         sizeBytes: info.size_bytes,
         quality: defaultQuality,
         shrinkable: !info.is_dir && info.is_epub,
-        status: 'working',
+        status: 'queued',
         progress: null,
         outcome: null,
         error: null
@@ -160,9 +171,18 @@
       }
 
       jobs.push(job);
-      if (job.status === 'working') {
-        void runJob(job.id);
-      }
+      if (job.status === 'queued') queuedAny = true;
+    }
+    if (queuedAny) startQueued();
+  }
+
+  /** Start waiting rows while fewer than MAX_CONCURRENT_JOBS are running. */
+  function startQueued() {
+    while (jobs.filter((job) => job.status === 'working').length < MAX_CONCURRENT_JOBS) {
+      const next = jobs.find((job) => job.status === 'queued');
+      if (!next) return;
+      next.status = 'working';
+      void runJob(next.id);
     }
   }
 
@@ -171,14 +191,23 @@
     if (!job) return;
     try {
       const outcome = await TauriService.shrinkEpubFile(job.id, job.path, job.quality);
-      job.outcome = outcome;
-      job.status = 'done';
+      const current = jobs.find((candidate) => candidate.id === jobId);
+      if (!current) return;
+      current.outcome = outcome;
+      current.error = null;
+      current.status = 'done';
     } catch (error) {
-      job.error = error instanceof Error ? error.message : String(error);
-      job.status = 'error';
-      notifications.add(`${job.name}: ${job.error}`, 'error');
+      const current = jobs.find((candidate) => candidate.id === jobId);
+      // The row was removed, or Stop already marked it stopped: a cancelled
+      // engine run must not turn it into an error toast.
+      if (!current || current.status === 'stopped') return;
+      current.error = error instanceof Error ? error.message : String(error);
+      current.status = 'error';
+      notifications.add(`${current.name}: ${current.error}`, 'error');
     } finally {
-      job.progress = null;
+      const current = jobs.find((candidate) => candidate.id === jobId);
+      if (current) current.progress = null;
+      startQueued();
     }
   }
 
@@ -186,20 +215,39 @@
    *  tier. The previous output stays on disk (nothing is ever deleted); the
    *  row shows the newest result. */
   function reshrink(job: ShrinkJob) {
-    if (!job.shrinkable || job.status === 'working') return;
-    job.status = 'working';
+    if (!job.shrinkable || job.status === 'working' || job.status === 'queued') return;
+    job.status = 'queued';
     job.outcome = null;
     job.error = null;
     job.progress = null;
-    void runJob(job.id);
+    startQueued();
   }
 
   function removeJob(jobId: string) {
-    jobs = jobs.filter((job) => job.id !== jobId);
+    const job = jobs.find((candidate) => candidate.id === jobId);
+    if (!job) return;
+    if (job.status === 'working') {
+      void TauriService.cancelShrink(jobId).catch(() => {});
+    }
+    jobs = jobs.filter((candidate) => candidate.id !== jobId);
+  }
+
+  function stopAll() {
+    for (const job of jobs) {
+      if (job.status === 'working') {
+        void TauriService.cancelShrink(job.id).catch(() => {});
+      }
+      if (job.status === 'working' || job.status === 'queued') {
+        job.status = 'stopped';
+        job.progress = null;
+        job.outcome = null;
+        job.error = null;
+      }
+    }
   }
 
   function clearFinished() {
-    jobs = jobs.filter((job) => job.status === 'working');
+    jobs = jobs.filter((job) => job.status === 'working' || job.status === 'queued');
   }
 
   async function revealOutput(job: ShrinkJob) {
@@ -282,6 +330,10 @@
                     />
                     <span class="meta">{job.progress ? job.progress.entry_name : 'Starting…'}</span>
                   </span>
+                {:else if job.status === 'queued'}
+                  <span class="meta">Waiting…</span>
+                {:else if job.status === 'stopped'}
+                  <span class="meta">Stopped</span>
                 {:else}
                   <span class="meta" class:error-text={job.status === 'error'}>{jobDetail(job)}</span>
                 {/if}
@@ -292,11 +344,14 @@
                     <Dropdown
                       options={QUALITY_OPTIONS}
                       bind:value={job.quality}
-                      disabled={job.status === 'working'}
+                      disabled={job.status === 'working' || job.status === 'queued'}
                       title="Quality for this book — changing it shrinks it again"
                       onchange={() => reshrink(job)}
                     />
                   </span>
+                {/if}
+                {#if job.status === 'stopped'}
+                  <Button onclick={() => reshrink(job)}>Shrink</Button>
                 {/if}
                 {#if job.status === 'done'}
                   <Button onclick={() => revealOutput(job)}>Show</Button>
@@ -310,9 +365,12 @@
         </ul>
         <div class="list-actions">
           <Button onclick={chooseFiles}>Add Files…</Button>
-          <Button onclick={clearFinished} disabled={jobs.every((job) => job.status === 'working')}>
+          <Button onclick={clearFinished} disabled={!hasFinishedJobs}>
             Clear Finished
           </Button>
+          {#if hasActiveJobs}
+            <Button onclick={stopAll} title="Stop all running books">Stop</Button>
+          {/if}
         </div>
       {/if}
     </main>
