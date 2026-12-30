@@ -19,6 +19,8 @@ pub struct PathInfo {
     pub path: String,
     pub name: String,
     pub size_bytes: u64,
+    /// Modification time in milliseconds since the Unix epoch, when available.
+    pub modified_ms: Option<u64>,
     pub is_dir: bool,
     pub is_epub: bool,
 }

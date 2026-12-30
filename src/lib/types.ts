@@ -12,6 +12,7 @@ export interface PathInfo {
   path: string;
   name: string;
   size_bytes: number;
+  modified_ms: number | null;
   is_dir: boolean;
   is_epub: boolean;
 }
@@ -48,6 +49,8 @@ export interface ShrinkJob {
   path: string;
   name: string;
   sizeBytes: number;
+  /** Source modification time when the book was last inspected. */
+  modifiedMs: number | null;
   /** This book's own quality tier (seeded from the default setting). */
   quality: QualityTier;
   /** False for rejected drops (folders, non-EPUBs) — no quality dropdown. */

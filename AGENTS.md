@@ -75,8 +75,11 @@ one file failed, `2` bad arguments (clap).
 ## Desktop App Contract (`src-tauri` + `src`)
 
 Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
-- `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — name/size/is_dir/is_epub
-  for dropped or picked paths.
+- `inspect_paths(paths: Vec<String>) -> Vec<PathInfo>` — name/size/modified_ms/
+  is_dir/is_epub for dropped or picked paths.
+- `output_exists(path) -> bool` — true when a finished row's output copy is
+  still a regular file; dropping an unchanged done book then reuses its row and
+  reports `Already done: old → new` instead of shrinking again.
 - `shrink_epub_file(job_id, path, quality) -> ShrinkOutcome` — runs the engine
   on a blocking thread; several jobs may run concurrently.
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.

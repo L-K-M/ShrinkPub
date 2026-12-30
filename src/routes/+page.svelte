@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -131,6 +131,8 @@
       return;
     }
 
+    const alreadyDone: ShrinkJob[] = [];
+
     for (const info of infos) {
       // Skip files that are already in the list and not finished.
       const active = jobs.some(
@@ -138,11 +140,44 @@
       );
       if (active) continue;
 
+      const finished = jobs.find(
+        (job) => job.path === info.path && job.status === 'done' && job.outcome !== null
+      );
+      if (finished && finished.outcome) {
+        const unchanged =
+          finished.modifiedMs !== null &&
+          info.modified_ms !== null &&
+          finished.sizeBytes === info.size_bytes &&
+          finished.modifiedMs === info.modified_ms;
+        let copyPresent = false;
+        if (unchanged) {
+          try {
+            copyPresent = await TauriService.outputExists(finished.outcome.output_path);
+          } catch {
+            copyPresent = false;
+          }
+        }
+        if (unchanged && copyPresent) {
+          alreadyDone.push(finished);
+          continue;
+        }
+        finished.sizeBytes = info.size_bytes;
+        finished.modifiedMs = info.modified_ms;
+        finished.outcome = null;
+        finished.error = null;
+        finished.progress = null;
+        finished.status = 'working';
+        void focusRow(finished.id);
+        void runJob(finished.id);
+        continue;
+      }
+
       const job: ShrinkJob = {
         id: crypto.randomUUID(),
         path: info.path,
         name: info.name,
         sizeBytes: info.size_bytes,
+        modifiedMs: info.modified_ms,
         quality: defaultQuality,
         shrinkable: !info.is_dir && info.is_epub,
         status: 'working',
@@ -164,6 +199,30 @@
         void runJob(job.id);
       }
     }
+
+    if (alreadyDone.length === 1) {
+      const job = alreadyDone[0];
+      notifications.add(
+        `Already done: ${formatBytes(job.outcome!.input_bytes)} → ${formatBytes(job.outcome!.output_bytes)}`,
+        'info'
+      );
+    } else if (alreadyDone.length > 1) {
+      notifications.add(`${alreadyDone.length} books were already done`, 'info');
+    }
+
+    if (alreadyDone.length > 0) {
+      const finishedIds = new Set(alreadyDone.map((job) => job.id));
+      const firstRow = jobs.find((job) => finishedIds.has(job.id)) ?? alreadyDone[0];
+      void focusRow(firstRow.id);
+    }
+  }
+
+  async function focusRow(jobId: string) {
+    await tick();
+    const row = document.querySelector<HTMLElement>(`[data-job-id="${CSS.escape(jobId)}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: 'nearest' });
+    row.focus();
   }
 
   async function runJob(jobId: string) {
@@ -267,7 +326,7 @@
       {:else}
         <ul class="file-list">
           {#each jobs as job (job.id)}
-            <li class="file-row" class:failed={job.status === 'error'}>
+            <li class="file-row" class:failed={job.status === 'error'} data-job-id={job.id} tabindex="-1">
               <span class="file-icon"><ArchiveFileIcon size={28} alt="" /></span>
               <span class="texts">
                 <span class="file-name" title={job.path}>{job.name}</span>
@@ -413,6 +472,11 @@
     gap: 10px;
     padding: 8px 12px;
     border-bottom: 1px solid color-mix(in srgb, var(--system7-color-ink, #000) 15%, transparent);
+  }
+
+  .file-row:focus {
+    outline: 2px dotted var(--system7-color-ink, #000);
+    outline-offset: -3px;
   }
 
   .file-icon {
