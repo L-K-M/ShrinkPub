@@ -60,6 +60,27 @@
   const hasFinishedJobs = $derived(
     jobs.some((job) => job.status !== 'working' && job.status !== 'queued')
   );
+  // A quiet live region for screen readers: status changes update this text
+  // (waiting -> shrinking -> done), while per-entry progress does not.
+  const statusSummary = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const job of jobs) {
+      const status = String(job.status);
+      counts.set(status, (counts.get(status) ?? 0) + 1);
+    }
+    const order = ['queued', 'working', 'stopped', 'error', 'done'];
+    const words: Record<string, string> = {
+      queued: 'waiting',
+      working: 'shrinking',
+      stopped: 'stopped',
+      error: 'failed',
+      done: 'done'
+    };
+    return order
+      .filter((status) => counts.has(status))
+      .map((status) => `${counts.get(status)} ${words[status] ?? status}`)
+      .join(', ');
+  });
 
   onMount(() => {
     loadPersistedQuality();
@@ -300,6 +321,8 @@
   class:drop-active={isDropActive}
   style={windowStyle}
 >
+  <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{statusSummary}</p>
+
   <TitleBar
     title="ShrinkPub"
     focused={windowFocused}
@@ -425,6 +448,18 @@
     height: 100vh;
     overflow: hidden;
     background: var(--system7-color-paper, #fff);
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   .drop-active .content {
