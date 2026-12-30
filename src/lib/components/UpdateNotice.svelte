@@ -43,7 +43,8 @@
   .update-notice {
     position: fixed;
     right: 20px;
-    bottom: 20px;
+    top: 48px;
+    bottom: auto;
     z-index: var(--system7-z-notification, 1000);
     width: 300px;
     max-width: calc(100vw - 40px);

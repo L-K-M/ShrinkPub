@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use shrinkpub_core::{has_epub_extension, shrink_epub, Quality};
+use shrinkpub_core::{has_epub_extension, shrink_epub, Quality, ShrinkError};
 use tauri::Emitter;
 
 use crate::models::{PathInfo, ShrinkOutcome, ShrinkProgress, SystemColors};
@@ -44,6 +44,35 @@ pub fn inspect_paths(paths: Vec<String>) -> Vec<PathInfo> {
         .collect()
 }
 
+/// Turn an engine error into a short message for the window. The core errors
+/// carry full paths and zip details so the CLI can explain itself; the window
+/// shows only the problem and its likely fix.
+fn user_error(error: &ShrinkError) -> String {
+    match error {
+        ShrinkError::Read { source, .. } => match source.kind() {
+            std::io::ErrorKind::NotFound => "The file could not be found.".into(),
+            std::io::ErrorKind::PermissionDenied => {
+                "You do not have permission to read this book.".into()
+            }
+            _ => "Could not read this book.".into(),
+        },
+        ShrinkError::NotAnEpub { reason, .. } if reason.starts_with("no EPUB mimetype") => {
+            "This file is not an EPUB.".into()
+        }
+        ShrinkError::NotAnEpub { .. } => "This is not an EPUB, or the file is damaged.".into(),
+        ShrinkError::CreateOutput { source, .. } => match source.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                "Could not create the shrunk copy: permission denied.".into()
+            }
+            std::io::ErrorKind::AlreadyExists => {
+                "Could not create the shrunk copy: the name is already taken.".into()
+            }
+            _ => "Could not create the shrunk copy.".into(),
+        },
+        ShrinkError::Write { .. } => "Could not finish writing the shrunk copy.".into(),
+    }
+}
+
 /// Shrink one EPUB at the given quality tier. Runs on a blocking thread so
 /// several files can crunch in parallel while the UI stays live; per-entry
 /// progress is emitted as [`SHRINK_PROGRESS_EVENT`] tagged with `job_id`.
@@ -76,7 +105,7 @@ pub async fn shrink_epub_file(
                 );
             }
         })
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| user_error(&error))?;
 
         Ok(ShrinkOutcome {
             output_path: report.output_path.to_string_lossy().into_owned(),
@@ -95,4 +124,47 @@ pub async fn shrink_epub_file(
 #[tauri::command]
 pub fn get_system_colors() -> SystemColors {
     crate::system_colors::get_system_colors()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn errors_shown_in_the_window_are_short_and_do_not_leak_paths() {
+        let path = PathBuf::from("/Users/someone/Private/Book.epub");
+
+        let not_epub = ShrinkError::NotAnEpub {
+            path: path.clone(),
+            reason: "not a zip container (invalid Zip archive: Could not find EOCD)".into(),
+        };
+        let message = user_error(&not_epub);
+        assert_eq!(message, "This is not an EPUB, or the file is damaged.");
+        assert!(!message.contains("Private") && !message.contains("Zip"));
+
+        let no_container = ShrinkError::NotAnEpub {
+            path: path.clone(),
+            reason: "no EPUB mimetype or META-INF/container.xml entry".into(),
+        };
+        assert_eq!(user_error(&no_container), "This file is not an EPUB.");
+
+        let missing = ShrinkError::Read {
+            path: path.clone(),
+            source: std::io::Error::new(ErrorKind::NotFound, "no such file"),
+        };
+        assert_eq!(user_error(&missing), "The file could not be found.");
+
+        let denied = ShrinkError::CreateOutput {
+            path: path.clone(),
+            source: std::io::Error::new(ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(
+            user_error(&denied),
+            "Could not create the shrunk copy: permission denied."
+        );
+        for error in [&not_epub, &no_container, &missing, &denied] {
+            assert!(!user_error(error).contains("/Users/"));
+        }
+    }
 }
