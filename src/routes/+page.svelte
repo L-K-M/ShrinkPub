@@ -18,6 +18,7 @@
   import type { QualityTier, ShrinkJob, SystemColors } from '#lib/types.ts';
   import { TauriService } from '#lib/tauri.ts';
   import { WindowManager } from '#lib/windowManager.ts';
+  import { installKeyboardAccess } from '#lib/keyboard.ts';
   import { notifications } from '#lib/util/notifications.ts';
   import { formatBytes, formatSaving } from '#lib/util/format.ts';
 
@@ -54,6 +55,7 @@
   onMount(() => {
     loadPersistedQuality();
     void loadSystemColors();
+    const removeKeyboardAccess = installKeyboardAccess();
 
     const unlistenFocus = appWindow.onFocusChanged(({ payload }) => {
       windowFocused = payload;
@@ -78,6 +80,7 @@
     });
 
     return () => {
+      removeKeyboardAccess();
       unlistenFocus.then((fn) => fn());
       unlistenProgress.then((fn) => fn());
       unlistenDrop.then((fn) => fn());
@@ -302,7 +305,7 @@
                   <Button onclick={() => revealOutput(job)}>Show</Button>
                 {/if}
                 <Button variant="icon" onclick={() => removeJob(job.id)} title="Remove from list">
-                  <TrashIcon size={16} alt="Remove" />
+                  <TrashIcon size={16} alt="" />
                 </Button>
               </span>
             </li>
@@ -480,6 +483,13 @@
   /* The library dropdown's 180px min-width is too wide for a list row. */
   .row-quality :global(.sys7-dropdown) {
     min-width: 120px;
+  }
+
+  /* Sysfont has no ellipsis glyph, so the fallback font's taller metrics push
+     labels ending in … lower and make their buttons taller than the rest.
+     A fixed line height keeps every button label on the same baseline. */
+  .window-frame :global(.sys7-btn:not(.icon-btn)) {
+    line-height: 18px;
   }
 
   .settings-title {
