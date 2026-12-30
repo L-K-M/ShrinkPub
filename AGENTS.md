@@ -89,7 +89,9 @@ first/last entry). The event name constant lives in `commands.rs` and is
 mirrored in `src/lib/tauri.ts`. The window shows a percentage rather than the
 raw `entry_name`; `commands.rs::user_error` shortens engine errors for the
 window without local paths; a batch finishing while the window is unfocused
-calls `requestUserAttention` once.
+calls `requestUserAttention` once. Errors that a row shows stay in the row
+(no pop-up); the footer's failed count is a text button that scrolls to and
+focuses the first failed row.
 
 Frontend structure: all UI in `src/routes/+page.svelte` (Svelte 5 runes);
 `src/lib/tauri.ts` (`TauriService`, one typed static method per command);

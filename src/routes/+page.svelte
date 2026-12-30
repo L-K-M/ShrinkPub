@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window';
@@ -54,7 +54,7 @@
   const activeCount = $derived(
     jobs.filter((job) => String(job.status) === 'working' || String(job.status) === 'queued').length
   );
-  const summary = $derived.by(() => {
+  const summaryPrefix = $derived.by(() => {
     const parts: string[] = [];
     if (doneJobs.length > 0) {
       const input = doneJobs.reduce((sum, job) => sum + job.outcome!.input_bytes, 0);
@@ -68,6 +68,11 @@
       }
     }
     if (activeCount > 0) parts.push(`${activeCount} shrinking…`);
+    return parts.join(' · ');
+  });
+  const summary = $derived.by(() => {
+    const parts: string[] = [];
+    if (summaryPrefix) parts.push(summaryPrefix);
     if (failedCount > 0) parts.push(`${failedCount} failed`);
     return parts.join(' · ');
   });
@@ -208,7 +213,6 @@
     } catch (error) {
       job.error = error instanceof Error ? error.message : String(error);
       job.status = 'error';
-      notifications.add(`${job.name}: ${job.error}`, 'error');
     } finally {
       job.progress = null;
     }
@@ -232,6 +236,16 @@
 
   function clearFinished() {
     jobs = jobs.filter((job) => job.status === 'working');
+  }
+
+  async function focusFirstFailed() {
+    const firstFailed = jobs.find((job) => job.status === 'error');
+    if (!firstFailed) return;
+    await tick();
+    const row = document.querySelector<HTMLElement>(`[data-job-id="${CSS.escape(firstFailed.id)}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: 'center' });
+    row.focus();
   }
 
   async function revealOutput(job: ShrinkJob) {
@@ -325,7 +339,7 @@
       {:else}
         <ul class="file-list">
           {#each jobs as job (job.id)}
-            <li class="file-row" class:failed={job.status === 'error'}>
+            <li class="file-row" class:failed={job.status === 'error'} data-job-id={job.id} tabindex="-1">
               <span class="file-icon"><ArchiveFileIcon size={28} alt="" /></span>
               <span class="texts">
                 <span class="file-name" title={job.path}>{job.name}</span>
@@ -378,7 +392,20 @@
     <footer class="settings-bar">
       <Button onclick={() => (settingsOpen = true)}>Settings…</Button>
       {#if summary}
-        <span class="summary" title={summary}>{summary}</span>
+        <span class="summary" title={summary}>
+          {#if summaryPrefix}
+            <span class="summary-text">{summaryPrefix}</span>
+            {#if failedCount > 0}<span class="summary-sep"> · </span>{/if}
+          {/if}
+          {#if failedCount > 0}
+            <button
+              type="button"
+              class="failed-link"
+              onclick={focusFirstFailed}
+              title="Scroll to the first failed book">{failedCount} failed</button
+            >
+          {/if}
+        </span>
       {/if}
     </footer>
   {/if}
@@ -473,6 +500,11 @@
     border-bottom: 1px solid color-mix(in srgb, var(--system7-color-ink, #000) 15%, transparent);
   }
 
+  .file-row:focus {
+    outline: 2px dotted var(--system7-color-ink, #000);
+    outline-offset: -3px;
+  }
+
   .file-icon {
     flex: none;
     line-height: 0;
@@ -556,10 +588,40 @@
 
   .summary {
     margin-left: auto;
+    display: flex;
+    align-items: center;
+    min-width: 0;
     font-size: 18px;
     opacity: 0.75;
     white-space: nowrap;
+  }
+
+  .summary-text {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .summary-sep {
+    white-space: pre;
+  }
+
+  .failed-link {
+    flex: none;
+    appearance: none;
+    padding: 0 2px;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .failed-link:focus {
+    outline: 2px dotted var(--system7-color-ink, #000);
+    outline-offset: 2px;
   }
 </style>
