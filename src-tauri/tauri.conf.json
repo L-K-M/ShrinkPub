@@ -30,6 +30,15 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Utility",
+    "homepage": "https://github.com/L-K-M/ShrinkPub",
+    "copyright": "Copyright (c) 2020 L-K-M",
+    "longDescription": "ShrinkPub makes EPUB books smaller. Drop books into the window and each one\ngets a smaller copy next to it, with its images compressed again. The\noriginal is never changed, and an image is only replaced when the\nrecompressed version is actually smaller.",
+    "linux": {
+      "deb": {
+        "section": "utils"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

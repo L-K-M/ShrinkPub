@@ -17,10 +17,10 @@
   <developer id="ch.lkmc">
     <name>L-K-M</name>
   </developer>
-  <!-- Tauri writes an empty Categories= line to the desktop file, and
-       AppStream compose rejects an application without a category. -->
+  <!-- The same category as the desktop file gets from bundle.category, so that
+       AppStream compose finds it there too. -->
   <categories>
-    <category>Office</category>
+    <category>Utility</category>
   </categories>
   <url type="homepage">https://github.com/L-K-M/ShrinkPub</url>
   <url type="bugtracker">https://github.com/L-K-M/ShrinkPub/issues</url>
