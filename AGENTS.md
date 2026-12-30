@@ -58,6 +58,7 @@ write error the partial file is deleted instead.
 ## Core API (`shrinkpub-core`)
 
 - `shrink_epub(input: &Path, quality: Quality, progress: impl FnMut(Progress)) -> Result<ShrinkReport, ShrinkError>`
+- `shrink_epub_with_options(input: &Path, quality: Quality, options: &ShrinkOptions, progress: impl FnMut(Progress))` — same, with `ShrinkOptions { output_dir, dry_run }` (target folder, or measure to a counting sink without writing any file).
 - `Quality` — 7 tiers (`veryhigh` … `atrocious`), each mapping to a JPEG
   quality, an imagequant (min, max) range, and an optional max width
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.
@@ -68,9 +69,7 @@ write error the partial file is deleted instead.
 
 ## CLI Contract (`crates/shrinkpub-cli`)
 
-`shrinkpub [--quality <tier>] [--verbose] <EPUB>...` — shrinks each file,
-prints one summary line per book. Exit codes: `0` all succeeded, `1` at least
-one file failed, `2` bad arguments (clap).
+`shrinkpub [--quality <tier>] [--verbose] [--output-dir DIR] [--dry-run] [--jobs N] [--json] [--quiet] [--skip-existing] [--max-size SIZE] <PATH>...` — shrinks files or recursively discovers `.epub` files inside folders, prints one summary line per book (or JSON Lines with `--json`), and puts results in `--output-dir` when given. `--dry-run` reports sizes without writing, `--skip-existing` avoids adding another numbered copy in a rerun, and `--max-size` tries lower tiers until the output fits (or fails without writing). Exit codes: `0` all succeeded/skipped, `1` at least one file failed, `2` bad arguments (clap).
 
 ## Desktop App Contract (`src-tauri` + `src`)
 
