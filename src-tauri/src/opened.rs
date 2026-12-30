@@ -9,10 +9,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use shrinkpub_core::has_epub_extension;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 use tauri::{Emitter, Manager};
 
 /// Event telling the window to call `take_opened_paths`. Mirrored in
-/// `src/lib/tauri.ts`.
+/// `src/lib/tauri.ts`. Only these systems send files to a running app; the
+/// others pass them as arguments when they start it.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 pub const OPEN_PATHS_EVENT: &str = "shrinkpub://open-paths";
 
 #[derive(Default)]
@@ -55,6 +58,7 @@ pub fn paths_from_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 /// Queue paths and wake the window. The queue is drained by the frontend.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 pub fn queue_open(app: &tauri::AppHandle, paths: Vec<String>) {
     if paths.is_empty() {
         return;
