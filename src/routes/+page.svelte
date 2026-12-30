@@ -131,6 +131,8 @@
       return;
     }
 
+    const alreadyDone: ShrinkJob[] = [];
+
     for (const info of infos) {
       // Skip files that are already in the list and not finished.
       const active = jobs.some(
@@ -156,11 +158,7 @@
           }
         }
         if (unchanged && copyPresent) {
-          notifications.add(
-            `Already done: ${formatBytes(finished.outcome.input_bytes)} → ${formatBytes(finished.outcome.output_bytes)}`,
-            'info'
-          );
-          void focusRow(finished.id);
+          alreadyDone.push(finished);
           continue;
         }
         finished.sizeBytes = info.size_bytes;
@@ -200,6 +198,22 @@
       if (job.status === 'working') {
         void runJob(job.id);
       }
+    }
+
+    if (alreadyDone.length === 1) {
+      const job = alreadyDone[0];
+      notifications.add(
+        `Already done: ${formatBytes(job.outcome!.input_bytes)} → ${formatBytes(job.outcome!.output_bytes)}`,
+        'info'
+      );
+    } else if (alreadyDone.length > 1) {
+      notifications.add(`${alreadyDone.length} books were already done`, 'info');
+    }
+
+    if (alreadyDone.length > 0) {
+      const finishedIds = new Set(alreadyDone.map((job) => job.id));
+      const firstRow = jobs.find((job) => finishedIds.has(job.id)) ?? alreadyDone[0];
+      void focusRow(firstRow.id);
     }
   }
 
