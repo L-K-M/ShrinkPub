@@ -125,6 +125,17 @@ involved are designed to be copied between sibling apps unchanged.
   once first — `npx vite build` — because `tauri::generate_context!` embeds
   `build/`).
 
+## Licences
+
+The code is MIT (`LICENSE`), but the engine links `imagequant`, which is
+GPL-3.0-or-later, so the packages as a whole are GPL-3.0-or-later. Every
+package therefore carries `LICENSE` and `licenses/` (`bundle.resources`), the
+`License` of the rpm and the `<project_license>` of the Flatpak metadata name
+both, and `licenses/LICENCES.txt` says where the source code is. When
+`imagequant` is updated, copy its `COPYRIGHT` file over
+`licenses/libimagequant-COPYRIGHT` again. `licenses/README.md` lists what is
+still missing.
+
 ## Releases
 
 `scripts/release.sh X.Y.Z [--push]` — a stub over the shared `lkm-release`
