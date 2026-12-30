@@ -82,6 +82,22 @@ impl Quality {
         }
     }
 
+    /// Largest mean composite RGB difference (0-255 scale) accepted for a
+    /// palette PNG at this tier. If quantizing exceeds it, the encoder retries
+    /// with more colours and finally keeps the original if the picture still
+    /// looks worse than the limit.
+    pub(crate) fn png_error_limit(self) -> f32 {
+        match self {
+            Quality::VeryHigh => 2.0,
+            Quality::High => 2.5,
+            Quality::Medium => 3.0,
+            Quality::Low => 4.5,
+            Quality::VeryLow => 6.5,
+            Quality::Terrible => 8.0,
+            Quality::Atrocious => 12.0,
+        }
+    }
+
     pub(crate) fn max_width(self) -> Option<u32> {
         match self {
             Quality::VeryHigh | Quality::High | Quality::Medium => None,
@@ -118,6 +134,7 @@ mod tests {
             assert!(pair[0].png_quality().1 > pair[1].png_quality().1);
             let cap = |q: Quality| q.max_width().unwrap_or(u32::MAX);
             assert!(cap(pair[0]) >= cap(pair[1]));
+            assert!(pair[0].png_error_limit() <= pair[1].png_error_limit());
         }
     }
 }
