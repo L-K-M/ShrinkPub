@@ -55,6 +55,13 @@ The same engine ships as a CLI for batch use:
 cargo run -p shrinkpub-cli -- --quality low Book1.epub Book2.epub
 ```
 
+A hard output limit can be given instead of a fixed tier; ShrinkPub tries the
+tiers from best to worst and keeps the first copy that fits:
+
+```bash
+cargo run -p shrinkpub-cli -- --max-size 25MB Book.epub
+```
+
 ## How it shrinks
 
 EPUBs are zip containers whose weight is almost entirely JPEG/PNG payload.

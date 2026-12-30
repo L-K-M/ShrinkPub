@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use shrinkpub_core::{shrink_epub, Quality, ShrinkReport};
+use shrinkpub_core::{shrink_epub, shrink_epub_to_fit, FitShrinkOutcome, Quality, ShrinkReport};
 
 #[derive(Parser)]
 #[command(
@@ -22,13 +22,19 @@ struct Args {
     #[arg(required = true, value_name = "EPUB")]
     files: Vec<PathBuf>,
 
-    /// Quality tier: veryhigh, high, medium, low, verylow, terrible or atrocious.
-    #[arg(short, long, default_value = "medium", value_parser = parse_quality)]
-    quality: Quality,
+    /// Quality tier: veryhigh, high, medium, low, verylow, terrible or atrocious
+    /// (default: medium).
+    #[arg(short, long, value_parser = parse_quality)]
+    quality: Option<Quality>,
 
     /// Print per-entry progress while shrinking.
     #[arg(short, long)]
     verbose: bool,
+
+    /// Maximum output size, for example 25MB or 25MiB. Tries quality from
+    /// Very High to Atrocious and keeps the first level that fits.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "quality")]
+    max_size: Option<u64>,
 }
 
 fn parse_quality(raw: &str) -> Result<Quality, String> {
@@ -41,12 +47,47 @@ fn parse_quality(raw: &str) -> Result<Quality, String> {
     })
 }
 
+/// Parse a byte size with an optional unit: bytes by default, decimal
+/// KB/MB/GB, binary KiB/MiB/GiB, and the short K/M/G decimal forms.
+fn parse_size(raw: &str) -> Result<u64, String> {
+    let text = raw.trim();
+    let split = text
+        .find(|character: char| !character.is_ascii_digit() && character != '.')
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid size \"{raw}\" (try 25MB or 25MiB)"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("invalid size \"{raw}\" (try 25MB or 25MiB)"));
+    }
+    let multiplier = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1.0,
+        "K" | "KB" => 1_000.0,
+        "KIB" => 1024.0,
+        "M" | "MB" => 1_000_000.0,
+        "MIB" => 1024.0 * 1024.0,
+        "G" | "GB" => 1_000_000_000.0,
+        "GIB" => 1024.0 * 1024.0 * 1024.0,
+        _ => {
+            return Err(format!(
+                "invalid size unit in \"{raw}\" (try 25MB or 25MiB)"
+            ))
+        }
+    };
+    let bytes = value * multiplier;
+    if bytes > u64::MAX as f64 || bytes.round() < 1.0 {
+        return Err(format!("invalid size \"{raw}\" (try 25MB or 25MiB)"));
+    }
+    Ok(bytes.round() as u64)
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
 
     let mut failures = 0;
     for file in &args.files {
-        let result = shrink_epub(file, args.quality, |progress| {
+        let progress = |progress: shrinkpub_core::Progress<'_>| {
             if args.verbose {
                 eprintln!(
                     "  [{}/{}] {}",
@@ -55,9 +96,36 @@ fn main() -> ExitCode {
                     progress.entry_name
                 );
             }
-        });
+        };
+        let result: Result<(ShrinkReport, Option<Quality>), String> =
+            if let Some(limit) = args.max_size {
+                match shrink_epub_to_fit(file, limit, progress) {
+                    Ok(FitShrinkOutcome::Fit { report, quality }) => Ok((report, Some(quality))),
+                    Ok(FitShrinkOutcome::TooLarge {
+                        smallest_bytes,
+                        quality,
+                    }) => Err(format!(
+                        "{} cannot fit under {} (even {} is {})",
+                        file.display(),
+                        format_bytes(limit),
+                        quality.label(),
+                        format_bytes(smallest_bytes)
+                    )),
+                    Err(error) => Err(error.to_string()),
+                }
+            } else {
+                shrink_epub(file, args.quality.unwrap_or(Quality::Medium), progress)
+                    .map(|report| (report, None))
+                    .map_err(|error| error.to_string())
+            };
         match result {
-            Ok(report) => println!("{}", summarize(file, &report)),
+            Ok((report, quality)) => {
+                let mut line = summarize(file, &report);
+                if let Some(quality) = quality {
+                    line.push_str(&format!(" (quality {})", quality.id()));
+                }
+                println!("{line}");
+            }
             Err(error) => {
                 eprintln!("error: {error}");
                 failures += 1;
@@ -135,6 +203,32 @@ mod tests {
         assert_eq!(format_saving(100, 100), "nothing");
         assert_eq!(format_saving(100, 120), "nothing");
         assert_eq!(format_saving(0, 0), "nothing");
+    }
+
+    #[test]
+    fn fixed_quality_and_target_size_conflict() {
+        assert!(Args::try_parse_from(["shrinkpub", "book.epub"]).is_ok());
+        assert!(Args::try_parse_from([
+            "shrinkpub",
+            "--quality",
+            "low",
+            "--max-size",
+            "25MB",
+            "book.epub"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_decimal_and_binary_sizes() {
+        assert_eq!(parse_size("25000000"), Ok(25_000_000));
+        assert_eq!(parse_size("25MB"), Ok(25_000_000));
+        assert_eq!(parse_size("25 MB"), Ok(25_000_000));
+        assert_eq!(parse_size("25MiB"), Ok(25 * 1024 * 1024));
+        assert_eq!(parse_size("1.5KiB"), Ok(1536));
+        assert!(parse_size("zero").is_err());
+        assert!(parse_size("0").is_err());
+        assert!(parse_size("1XB").is_err());
     }
 
     #[test]

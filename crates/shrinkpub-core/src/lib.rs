@@ -19,13 +19,15 @@
 //!   is stored uncompressed, as OCF requires — even when the source got that
 //!   wrong.
 
+mod fit;
 mod image_codec;
 mod quality;
 
+pub use fit::{shrink_epub_to_fit, FitShrinkOutcome};
 pub use quality::Quality;
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use zip::result::ZipError;
@@ -98,6 +100,11 @@ pub fn shrink_epub(
     quality: Quality,
     mut progress: impl FnMut(Progress<'_>),
 ) -> Result<ShrinkReport, ShrinkError> {
+    let (input_bytes, mut archive) = open_epub(input)?;
+    write_final_output(input, input_bytes, &mut archive, quality, &mut progress)
+}
+
+pub(crate) fn open_epub(input: &Path) -> Result<(u64, ZipArchive<BufReader<File>>), ShrinkError> {
     let read_err = |source| ShrinkError::Read {
         path: input.to_path_buf(),
         source,
@@ -114,17 +121,25 @@ pub fn shrink_epub(
             },
         })?;
     validate_epub(&mut archive, input)?;
+    Ok((input_bytes, archive))
+}
 
+pub(crate) fn write_final_output<R: Read + Seek>(
+    input: &Path,
+    input_bytes: u64,
+    archive: &mut ZipArchive<R>,
+    quality: Quality,
+    progress: &mut impl FnMut(Progress<'_>),
+) -> Result<ShrinkReport, ShrinkError> {
     let output = create_output(input)?;
-    let result =
-        write_shrunk(&mut archive, output.part_file, quality, &mut progress).map_err(|source| {
-            // Never leave a half-written book behind.
-            let _ = fs::remove_file(&output.part_path);
-            ShrinkError::Write {
-                path: output.part_path.clone(),
-                source,
-            }
-        })?;
+    let result = write_shrunk(archive, output.part_file, quality, progress).map_err(|source| {
+        // Never leave a half-written book behind.
+        let _ = fs::remove_file(&output.part_path);
+        ShrinkError::Write {
+            path: output.part_path.clone(),
+            source,
+        }
+    })?;
 
     // Everything streamed into the `.part` sibling; the final name comes into
     // existence only now, complete.
@@ -235,13 +250,13 @@ struct WriteOutcome {
     images_kept: usize,
 }
 
-fn write_shrunk<R: Read + std::io::Seek>(
+pub(crate) fn write_shrunk<R: Read + Seek, W: Write + Seek>(
     archive: &mut ZipArchive<R>,
-    out_file: File,
+    output: W,
     quality: Quality,
     progress: &mut impl FnMut(Progress<'_>),
 ) -> Result<WriteOutcome, ZipError> {
-    let mut writer = ZipWriter::new(BufWriter::new(out_file));
+    let mut writer = ZipWriter::new(BufWriter::new(output));
     let mut outcome = WriteOutcome {
         images_recompressed: 0,
         images_kept: 0,

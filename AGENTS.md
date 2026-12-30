@@ -58,19 +58,27 @@ write error the partial file is deleted instead.
 ## Core API (`shrinkpub-core`)
 
 - `shrink_epub(input: &Path, quality: Quality, progress: impl FnMut(Progress)) -> Result<ShrinkReport, ShrinkError>`
+- `shrink_epub_to_fit(input: &Path, target_bytes: u64, progress: impl FnMut(Progress)) -> Result<FitShrinkOutcome, ShrinkError>`
+  — measures tiers from best to worst in a counting writer, writes only the
+  first fitting tier, and reports the smallest measured size without writing
+  when none fits (`fit.rs`).
 - `Quality` — 7 tiers (`veryhigh` … `atrocious`), each mapping to a JPEG
   quality, an imagequant (min, max) range, and an optional max width
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.
 - `ShrinkReport { output_path, input_bytes, output_bytes, images_recompressed, images_kept, entries_total }`
 - `has_epub_extension(path)` — cheap pre-filter for drag-and-drop.
-- Module map: `lib.rs` (pipeline + errors), `quality.rs` (tiers),
-  `image_codec.rs` (JPEG re-encode, PNG quantization via imagequant+lodepng).
+- Module map: `lib.rs` (pipeline + errors), `fit.rs` (target-size search),
+  `quality.rs` (tiers), `image_codec.rs` (JPEG re-encode, PNG quantization
+  via imagequant+lodepng).
 
 ## CLI Contract (`crates/shrinkpub-cli`)
 
-`shrinkpub [--quality <tier>] [--verbose] <EPUB>...` — shrinks each file,
-prints one summary line per book. Exit codes: `0` all succeeded, `1` at least
-one file failed, `2` bad arguments (clap).
+`shrinkpub [--quality <tier>] [--verbose] [--max-size <size>] <EPUB>...` —
+shrinks each file, prints one summary line per book. Sizes accept bytes or
+KB/MB/GB (decimal) and KiB/MiB/GiB (binary). With `--max-size` the CLI tries
+tiers from best to worst and keeps the first output that fits; if none fits it
+reports the smallest possible size and writes nothing. Exit codes: `0` all
+succeeded, `1` at least one file failed, `2` bad arguments (clap).
 
 ## Desktop App Contract (`src-tauri` + `src`)
 
