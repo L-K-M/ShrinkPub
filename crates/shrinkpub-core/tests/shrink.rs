@@ -452,3 +452,139 @@ fn epub_extension_helper() {
     assert!(!has_epub_extension(Path::new("archive.zip")));
     assert!(!has_epub_extension(Path::new("epub")));
 }
+
+#[test]
+fn a_file_appearing_during_the_shrink_is_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let racing = dir.path().join("Book (shrunk).epub");
+    let mut raced = false;
+
+    let report = shrink_epub(&input, Quality::Atrocious, |_| {
+        if !raced {
+            fs::write(&racing, b"someone else's file").unwrap();
+            raced = true;
+        }
+    })
+    .unwrap();
+
+    assert_eq!(fs::read(&racing).unwrap(), b"someone else's file");
+    assert_eq!(report.output_path, dir.path().join("Book (shrunk 2).epub"));
+    assert!(!dir.path().join("Book (shrunk 2).epub.part").exists());
+}
+
+#[test]
+fn long_names_are_truncated_to_fit_without_splitting_characters() {
+    for stem in ["a".repeat(240), "é".repeat(120)] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = standard_fixture(dir.path(), &format!("{stem}.epub"));
+
+        let report = shrink_epub(&input, Quality::Atrocious, |_| {}).unwrap();
+
+        let name = report.output_path.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() <= 255, "output name is {} bytes", name.len());
+        assert!(name.ends_with(" (shrunk).epub"));
+        assert!(report.output_path.exists());
+        assert!(!dir.path().join(format!("{name}.part")).exists());
+        assert_eq!(dir_entries(dir.path()).len(), 2, "only input and output");
+    }
+}
+
+#[test]
+fn copy_protected_books_are_refused_without_creating_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("Locked.epub");
+    let encryption = r#"<?xml version="1.0"?><encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><EncryptedData><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/><CipherData><CipherReference URI="OEBPS/chapter1.xhtml"/></CipherData></EncryptedData></encryption>"#;
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "META-INF/container.xml",
+                data: CONTAINER_XML.as_bytes().to_vec(),
+                method: CompressionMethod::Deflated,
+            },
+            FixtureEntry {
+                name: "META-INF/encryption.xml",
+                data: encryption.as_bytes().to_vec(),
+                method: CompressionMethod::Deflated,
+            },
+        ],
+    );
+    let before = dir_entries(dir.path());
+
+    match shrink_epub(&input, Quality::Medium, |_| {}) {
+        Err(ShrinkError::Protected { .. }) => {}
+        other => panic!("expected Protected error, got {other:?}"),
+    }
+    assert_eq!(dir_entries(dir.path()), before, "no output on refusal");
+}
+
+#[test]
+fn font_obfuscation_is_not_treated_as_drm() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("Obfuscated.epub");
+    let encryption = r#"<?xml version="1.0"?><encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><EncryptedData><EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/><CipherData><CipherReference URI="OEBPS/font.otf"/></CipherData></EncryptedData></encryption>"#;
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "META-INF/container.xml",
+                data: CONTAINER_XML.as_bytes().to_vec(),
+                method: CompressionMethod::Deflated,
+            },
+            FixtureEntry {
+                name: "META-INF/encryption.xml",
+                data: encryption.as_bytes().to_vec(),
+                method: CompressionMethod::Deflated,
+            },
+            FixtureEntry {
+                name: "OEBPS/chapter1.xhtml",
+                data: CHAPTER_XHTML.as_bytes().to_vec(),
+                method: CompressionMethod::Deflated,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+    assert!(report.output_path.exists());
+}
+
+#[test]
+fn broken_inputs_get_plain_language_reasons() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("Empty.epub");
+    fs::write(&empty, b"").unwrap();
+    let garbage = dir.path().join("Garbage.epub");
+    fs::write(&garbage, b"not a zip archive at all").unwrap();
+
+    match shrink_epub(&empty, Quality::Medium, |_| {}) {
+        Err(ShrinkError::NotAnEpub { reason, .. }) => {
+            assert_eq!(reason, "the file is empty");
+        }
+        other => panic!("expected NotAnEpub for empty file, got {other:?}"),
+    }
+    match shrink_epub(&garbage, Quality::Medium, |_| {}) {
+        Err(ShrinkError::NotAnEpub { reason, .. }) => {
+            assert!(
+                !reason.contains("EOCD"),
+                "reason leaked zip detail: {reason}"
+            );
+            assert!(reason.contains("not a ZIP archive") || reason.contains("damaged"));
+        }
+        other => panic!("expected NotAnEpub for garbage, got {other:?}"),
+    }
+    match shrink_epub(dir.path(), Quality::Medium, |_| {}) {
+        Err(ShrinkError::NotAnEpub { reason, .. }) => assert!(reason.contains("folder")),
+        other => panic!("expected NotAnEpub for folder, got {other:?}"),
+    }
+}
