@@ -55,6 +55,8 @@ export interface ShrinkJob {
   quality: QualityTier;
   /** False for rejected drops (folders, non-EPUBs) — no quality dropdown. */
   shrinkable: boolean;
+  /** True for a row that stands for a folder rather than a book file. */
+  isFolder: boolean;
   status: 'working' | 'done' | 'error';
   progress: ShrinkProgress | null;
   outcome: ShrinkOutcome | null;

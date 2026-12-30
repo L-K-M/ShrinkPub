@@ -7,8 +7,9 @@ the architecture shifts).
 ## Product Direction
 
 ShrinkPub makes EPUB files smaller. Drop `.epub` files (or a folder of them)
-onto the window (or pick them with the file dialog) and each gets a
-`Book (shrunk).epub` sibling next to the original. Books start at the default quality tier (set in the Settings
+onto the window, or use the Choose/Add Files and Folder buttons, and each book
+gets a `Book (shrunk).epub` sibling next to the original. Folder rows show a
+folder icon. Books start at the default quality tier (set in the Settings
 panel); every row has its own quality selector, and changing it shrinks that
 book again at the new tier. The tool is deliberately boring and safe:
 
