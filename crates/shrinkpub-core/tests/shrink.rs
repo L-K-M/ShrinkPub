@@ -6,7 +6,9 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
-use shrinkpub_core::{has_epub_extension, shrink_epub, Progress, Quality, ShrinkError};
+use shrinkpub_core::{
+    has_epub_extension, shrink_epub, shrink_epub_with_workers, Progress, Quality, ShrinkError,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -237,6 +239,32 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
         .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
         .collect();
     assert_eq!(names.iter().filter(|n| n.as_str() == "mimetype").count(), 1);
+}
+
+#[test]
+fn output_is_identical_for_any_worker_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Book.epub");
+    let mut outputs = Vec::new();
+    for workers in [1usize, 2, 4] {
+        let report = shrink_epub_with_workers(&input, Quality::Medium, workers, |_| {}).unwrap();
+        let archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
+        let names: Vec<String> = archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        drop(archive);
+        let entries: Vec<(String, Vec<u8>)> = names
+            .into_iter()
+            .map(|name| {
+                let data = entry_bytes(&report.output_path, &name);
+                (name, data)
+            })
+            .collect();
+        outputs.push(entries);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[0], outputs[2]);
 }
 
 #[test]
