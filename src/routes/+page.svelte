@@ -203,9 +203,10 @@
   }
 
   async function revealOutput(job: ShrinkJob) {
-    if (!job.outcome) return;
+    const outputPath = job.outcome?.output_path;
+    if (!outputPath) return;
     try {
-      await revealItemInDir(job.outcome.output_path);
+      await revealItemInDir(outputPath);
     } catch (error) {
       notifications.add(error instanceof Error ? error.message : String(error), 'error');
     }
@@ -213,9 +214,12 @@
 
   function jobDetail(job: ShrinkJob): string {
     if (job.status === 'done' && job.outcome) {
+      const images = `${job.outcome.images_recompressed} images recompressed`;
+      if (!job.outcome.output_path) {
+        return `Already as small as possible · ${formatBytes(job.outcome.input_bytes)} · ${images}`;
+      }
       const saving = formatSaving(job.outcome.input_bytes, job.outcome.output_bytes);
       const sizes = `${formatBytes(job.outcome.input_bytes)} → ${formatBytes(job.outcome.output_bytes)}`;
-      const images = `${job.outcome.images_recompressed} images recompressed`;
       return saving ? `${sizes} · saved ${saving} · ${images}` : `${sizes} · nothing saved · ${images}`;
     }
     if (job.status === 'error' && job.error) {
@@ -298,7 +302,7 @@
                     />
                   </span>
                 {/if}
-                {#if job.status === 'done'}
+                {#if job.status === 'done' && job.outcome?.output_path}
                   <Button onclick={() => revealOutput(job)}>Show</Button>
                 {/if}
                 <Button variant="icon" onclick={() => removeJob(job.id)} title="Remove from list">

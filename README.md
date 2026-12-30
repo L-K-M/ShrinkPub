@@ -5,9 +5,10 @@
 
 ShrinkPub is a Tauri desktop app that makes EPUB files smaller: drop your books
 into the window, pick a quality tier, and each one gets a recompressed
-`Book (shrunk).epub` sibling. Originals are never modified, images are only
-replaced when the recompressed version is actually smaller, and nothing is ever
-left behind on disk — the whole book is repacked in memory.
+`Book (shrunk).epub` sibling when that makes it smaller. Books that cannot get
+smaller are left alone without a duplicate copy. Originals are never modified,
+images are only replaced when the recompressed version is actually smaller, and
+nothing is ever left behind on disk — the whole book is repacked in memory.
 
 **Latest release:** v<!-- version -->2.0.0<!-- /version --> · [Download](https://github.com/L-K-M/ShrinkPub/releases/latest)
 

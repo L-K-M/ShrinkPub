@@ -15,6 +15,9 @@
 //! - **Recompression can only help**: an image is replaced only when the
 //!   re-encoded version is strictly smaller; otherwise the original bytes are
 //!   copied through raw. Non-image entries are always copied bit-for-bit.
+//! - **No useless copy**: if the finished book is not strictly smaller than
+//!   the source, the `.part` file is removed and no output is kept
+//!   (`output_path` is `None`).
 //! - **The output is spec-compliant**: the `mimetype` entry comes first and
 //!   is stored uncompressed, as OCF requires — even when the source got that
 //!   wrong.
@@ -49,8 +52,11 @@ pub struct Progress<'a> {
 /// What a completed shrink did.
 #[derive(Debug, Clone)]
 pub struct ShrinkReport {
-    pub output_path: PathBuf,
+    /// The written copy, or `None` when repacking did not make the book
+    /// strictly smaller and the `.part` file was discarded.
+    pub output_path: Option<PathBuf>,
     pub input_bytes: u64,
+    /// Size of the candidate result (even when no file was kept).
     pub output_bytes: u64,
     /// Images replaced by a smaller re-encoded version.
     pub images_recompressed: usize,
@@ -126,6 +132,29 @@ pub fn shrink_epub(
             }
         })?;
 
+    let output_bytes = fs::metadata(&output.part_path)
+        .map_err(|source| ShrinkError::CreateOutput {
+            path: output.final_path.clone(),
+            source,
+        })?
+        .len();
+    if output_bytes >= input_bytes {
+        // The finished candidate is no smaller than the original: keep the
+        // original only and leave no duplicate next to it.
+        fs::remove_file(&output.part_path).map_err(|source| ShrinkError::CreateOutput {
+            path: output.final_path.clone(),
+            source,
+        })?;
+        return Ok(ShrinkReport {
+            output_path: None,
+            input_bytes,
+            output_bytes,
+            images_recompressed: result.images_recompressed,
+            images_kept: result.images_kept,
+            entries_total: archive.len(),
+        });
+    }
+
     // Everything streamed into the `.part` sibling; the final name comes into
     // existence only now, complete.
     fs::rename(&output.part_path, &output.final_path).map_err(|source| {
@@ -136,15 +165,8 @@ pub fn shrink_epub(
         }
     })?;
 
-    let output_bytes = fs::metadata(&output.final_path)
-        .map_err(|source| ShrinkError::CreateOutput {
-            path: output.final_path.clone(),
-            source,
-        })?
-        .len();
-
     Ok(ShrinkReport {
-        output_path: output.final_path,
+        output_path: Some(output.final_path),
         input_bytes,
         output_bytes,
         images_recompressed: result.images_recompressed,

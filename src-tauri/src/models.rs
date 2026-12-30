@@ -35,7 +35,8 @@ pub struct ShrinkProgress {
 /// Result of a completed shrink job (mirror of `shrinkpub_core::ShrinkReport`).
 #[derive(Serialize, Clone)]
 pub struct ShrinkOutcome {
-    pub output_path: String,
+    /// `None` when the book could not get smaller and no copy was kept.
+    pub output_path: Option<String>,
     pub input_bytes: u64,
     pub output_bytes: u64,
     pub images_recompressed: usize,

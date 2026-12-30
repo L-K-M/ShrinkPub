@@ -6,7 +6,9 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
-use shrinkpub_core::{has_epub_extension, shrink_epub, Progress, Quality, ShrinkError};
+use shrinkpub_core::{
+    has_epub_extension, shrink_epub, Progress, Quality, ShrinkError, ShrinkReport,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -140,6 +142,13 @@ fn standard_fixture(dir: &Path, file_name: &str) -> PathBuf {
     path
 }
 
+fn written_path(report: &ShrinkReport) -> &Path {
+    report
+        .output_path
+        .as_deref()
+        .expect("expected a written output file")
+}
+
 fn entry_bytes(epub: &Path, entry_name: &str) -> Vec<u8> {
     let mut archive = ZipArchive::new(fs::File::open(epub).unwrap()).unwrap();
     let mut entry = archive.by_name(entry_name).unwrap();
@@ -167,7 +176,10 @@ fn shrinks_a_fixture_epub_without_leaving_anything_behind() {
     let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
 
     // Exactly one new file appeared, named the friendly way.
-    assert_eq!(report.output_path, dir.path().join("Fixture (shrunk).epub"));
+    assert_eq!(
+        report.output_path,
+        Some(dir.path().join("Fixture (shrunk).epub"))
+    );
     let mut expected = dir_before.clone();
     expected.push("Fixture (shrunk).epub".into());
     expected.sort();
@@ -181,21 +193,21 @@ fn shrinks_a_fixture_epub_without_leaving_anything_behind() {
     assert_eq!(report.images_kept, 0);
     assert!(report.output_bytes < report.input_bytes);
     assert!(
-        entry_bytes(&report.output_path, "OEBPS/images/photo.jpg").len()
+        entry_bytes(written_path(&report), "OEBPS/images/photo.jpg").len()
             < entry_bytes(&input, "OEBPS/images/photo.jpg").len()
     );
     assert!(
-        entry_bytes(&report.output_path, "OEBPS/images/chart.png").len()
+        entry_bytes(written_path(&report), "OEBPS/images/chart.png").len()
             < entry_bytes(&input, "OEBPS/images/chart.png").len()
     );
 
     // Non-image entries are copied bit-for-bit.
     assert_eq!(
-        entry_bytes(&report.output_path, "OEBPS/chapter1.xhtml"),
+        entry_bytes(written_path(&report), "OEBPS/chapter1.xhtml"),
         CHAPTER_XHTML.as_bytes()
     );
     assert_eq!(
-        entry_bytes(&report.output_path, "META-INF/container.xml"),
+        entry_bytes(written_path(&report), "META-INF/container.xml"),
         CONTAINER_XML.as_bytes()
     );
 }
@@ -223,13 +235,13 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
 
     let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
 
-    let mut archive = ZipArchive::new(fs::File::open(&report.output_path).unwrap()).unwrap();
+    let mut archive = ZipArchive::new(fs::File::open(written_path(&report)).unwrap()).unwrap();
     let first = archive.by_index(0).unwrap();
     assert_eq!(first.name().unwrap(), "mimetype");
     assert_eq!(first.compression(), CompressionMethod::Stored);
     drop(first);
     assert_eq!(
-        entry_bytes(&report.output_path, "mimetype"),
+        entry_bytes(written_path(&report), "mimetype"),
         b"application/epub+zip"
     );
     // And only one mimetype entry exists.
@@ -241,6 +253,39 @@ fn output_is_ocf_compliant_even_when_the_source_is_not() {
 
 #[test]
 fn images_that_would_grow_are_kept_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let tiny = jpeg_bytes(&photo_like(4, 4), 5);
+    let input = dir.path().join("Mixed.epub");
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/tiny.jpg",
+                data: tiny.clone(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/photo.jpg",
+                data: jpeg_bytes(&photo_like(900, 600), 95),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+
+    assert_eq!(report.images_recompressed, 1);
+    assert_eq!(report.images_kept, 1);
+    assert_eq!(entry_bytes(written_path(&report), "OEBPS/tiny.jpg"), tiny);
+}
+
+#[test]
+fn nothing_saved_leaves_no_copy() {
     let dir = tempfile::tempdir().unwrap();
     let tiny = jpeg_bytes(&photo_like(4, 4), 5);
     let input = dir.path().join("Tiny.epub");
@@ -259,12 +304,21 @@ fn images_that_would_grow_are_kept_byte_identical() {
             },
         ],
     );
+    let before = dir_entries(dir.path());
+    let input_before = fs::read(&input).unwrap();
 
     let report = shrink_epub(&input, Quality::VeryHigh, |_| {}).unwrap();
 
+    assert_eq!(report.output_path, None);
     assert_eq!(report.images_recompressed, 0);
     assert_eq!(report.images_kept, 1);
-    assert_eq!(entry_bytes(&report.output_path, "OEBPS/tiny.jpg"), tiny);
+    assert!(report.output_bytes >= report.input_bytes);
+    assert_eq!(
+        dir_entries(dir.path()),
+        before,
+        "no duplicate or .part kept"
+    );
+    assert_eq!(fs::read(&input).unwrap(), input_before);
 }
 
 #[test]
@@ -285,6 +339,11 @@ fn unquantizable_pngs_are_kept_at_high_tiers() {
                 data: noise.clone(),
                 method: CompressionMethod::Stored,
             },
+            FixtureEntry {
+                name: "OEBPS/chart.png",
+                data: chart_png_bytes(400, 400),
+                method: CompressionMethod::Stored,
+            },
         ],
     );
 
@@ -292,9 +351,13 @@ fn unquantizable_pngs_are_kept_at_high_tiers() {
 
     // Quantizing noise can't reach Very High's quality floor, so the engine
     // must keep the original bytes rather than butcher the image.
-    assert_eq!(report.images_recompressed, 0);
+    assert_eq!(report.images_recompressed, 1);
     assert_eq!(report.images_kept, 1);
-    assert_eq!(entry_bytes(&report.output_path, "OEBPS/photo.png"), noise);
+    assert_eq!(entry_bytes(written_path(&report), "OEBPS/photo.png"), noise);
+    assert!(
+        entry_bytes(written_path(&report), "OEBPS/chart.png").len()
+            < entry_bytes(&input, "OEBPS/chart.png").len()
+    );
 }
 
 #[test]
@@ -306,9 +369,18 @@ fn collisions_get_numbered_suffixes() {
     let second = shrink_epub(&input, Quality::Atrocious, |_| {}).unwrap();
     let third = shrink_epub(&input, Quality::Atrocious, |_| {}).unwrap();
 
-    assert_eq!(first.output_path, dir.path().join("Book (shrunk).epub"));
-    assert_eq!(second.output_path, dir.path().join("Book (shrunk 2).epub"));
-    assert_eq!(third.output_path, dir.path().join("Book (shrunk 3).epub"));
+    assert_eq!(
+        first.output_path,
+        Some(dir.path().join("Book (shrunk).epub"))
+    );
+    assert_eq!(
+        second.output_path,
+        Some(dir.path().join("Book (shrunk 2).epub"))
+    );
+    assert_eq!(
+        third.output_path,
+        Some(dir.path().join("Book (shrunk 3).epub"))
+    );
 }
 
 #[test]
@@ -322,7 +394,10 @@ fn stale_part_files_are_left_alone_and_never_clobbered() {
     let report = shrink_epub(&input, Quality::Atrocious, |_| {}).unwrap();
 
     // The slot whose .part exists is skipped, and the stale file is untouched.
-    assert_eq!(report.output_path, dir.path().join("Book (shrunk 2).epub"));
+    assert_eq!(
+        report.output_path,
+        Some(dir.path().join("Book (shrunk 2).epub"))
+    );
     assert_eq!(
         fs::read(&stale).unwrap(),
         b"crash leftovers from a previous run"
@@ -374,14 +449,15 @@ fn low_tiers_downscale_oversized_images() {
 
     let report = shrink_epub(&input, Quality::Low, |_| {}).unwrap();
 
-    let out = image::load_from_memory(&entry_bytes(&report.output_path, "OEBPS/wide.jpg")).unwrap();
+    let out =
+        image::load_from_memory(&entry_bytes(written_path(&report), "OEBPS/wide.jpg")).unwrap();
     assert_eq!(out.width(), 1600);
     assert_eq!(out.height(), 400, "aspect ratio must be preserved");
 
     // Medium and above never downscale.
     let untouched = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
     let out =
-        image::load_from_memory(&entry_bytes(&untouched.output_path, "OEBPS/wide.jpg")).unwrap();
+        image::load_from_memory(&entry_bytes(written_path(&untouched), "OEBPS/wide.jpg")).unwrap();
     assert_eq!(out.width(), 2000);
 }
 

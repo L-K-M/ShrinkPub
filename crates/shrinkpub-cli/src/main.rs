@@ -15,7 +15,7 @@ use shrinkpub_core::{shrink_epub, Quality, ShrinkReport};
     name = "shrinkpub",
     version,
     about = "Shrink EPUB files by recompressing the images inside them",
-    after_help = "Each input gets a \"<name> (shrunk).epub\" sibling; originals are never touched."
+    after_help = "A smaller copy is written as a \"<name> (shrunk).epub\" sibling; if nothing can be saved, no copy is left behind. Originals are never touched."
 )]
 struct Args {
     /// EPUB files to shrink.
@@ -73,10 +73,20 @@ fn main() -> ExitCode {
 }
 
 fn summarize(input: &std::path::Path, report: &ShrinkReport) -> String {
+    let Some(output_path) = &report.output_path else {
+        return format!(
+            "{}: already as small as possible ({} -> {}, saved nothing, {} images recompressed, {} kept as-is)",
+            input.display(),
+            format_bytes(report.input_bytes),
+            format_bytes(report.output_bytes),
+            report.images_recompressed,
+            report.images_kept,
+        );
+    };
     format!(
         "{} -> {} ({} -> {}, saved {}, {} images recompressed, {} kept as-is)",
         input.display(),
-        report.output_path.display(),
+        output_path.display(),
         format_bytes(report.input_bytes),
         format_bytes(report.output_bytes),
         format_saving(report.input_bytes, report.output_bytes),
@@ -135,6 +145,21 @@ mod tests {
         assert_eq!(format_saving(100, 100), "nothing");
         assert_eq!(format_saving(100, 120), "nothing");
         assert_eq!(format_saving(0, 0), "nothing");
+    }
+
+    #[test]
+    fn summarizes_a_book_that_cannot_get_smaller() {
+        let report = ShrinkReport {
+            output_path: None,
+            input_bytes: 1024,
+            output_bytes: 1024,
+            images_recompressed: 0,
+            images_kept: 1,
+            entries_total: 2,
+        };
+        let line = summarize(std::path::Path::new("Book.epub"), &report);
+        assert!(line.contains("already as small as possible"), "{line}");
+        assert!(!line.contains("(shrunk)"), "{line}");
     }
 
     #[test]

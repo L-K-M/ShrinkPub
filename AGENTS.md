@@ -8,12 +8,16 @@ the architecture shifts).
 
 ShrinkPub makes EPUB files smaller. Drop `.epub` files onto the window (or pick
 them with the file dialog) and each gets a `Book (shrunk).epub` sibling next to
-the original. Books start at the default quality tier (set in the Settings
+the original when the result is strictly smaller; a book that cannot get
+smaller leaves no copy behind and reports that it is already as small as
+possible. Books start at the default quality tier (set in the Settings
 panel); every row has its own quality selector, and changing it shrinks that
 book again at the new tier. The tool is deliberately boring and safe:
 
 - The original file is never modified or deleted.
 - An existing file is never overwritten (collision-suffixed output names).
+- If the repacked book is not strictly smaller than the source, the `.part` is
+  removed and no copy is kept (`ShrinkReport.output_path` is `None`).
 - A recompressed image is only used when it is *strictly smaller*; anything the
   engine can't improve (or can't decode) passes through byte-for-byte.
 - No temp files, no extraction directories — the repack happens in memory.
@@ -52,8 +56,9 @@ claim a collision-free `<stem> (shrunk[ N]).epub` slot (the bytes go to a
 `mimetype` first (stored) → stream every other entry: images
 (`.jpg/.jpeg/.png` by name) are decoded/re-encoded in memory
 (`image_codec.rs`) and used only if smaller, everything else is
-`raw_copy_file`d bit-for-bit → rename the `.part` to the final name → on any
-write error the partial file is deleted instead.
+`raw_copy_file`d bit-for-bit → if the finished book is not strictly smaller than
+the input, delete the `.part` and return no output; otherwise rename the `.part`
+to the final name → on any write error the partial file is deleted instead.
 
 ## Core API (`shrinkpub-core`)
 
@@ -61,7 +66,7 @@ write error the partial file is deleted instead.
 - `Quality` — 7 tiers (`veryhigh` … `atrocious`), each mapping to a JPEG
   quality, an imagequant (min, max) range, and an optional max width
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.
-- `ShrinkReport { output_path, input_bytes, output_bytes, images_recompressed, images_kept, entries_total }`
+- `ShrinkReport { output_path: Option<PathBuf>, input_bytes, output_bytes, images_recompressed, images_kept, entries_total }` — `output_path` is `None` when no smaller copy was written.
 - `has_epub_extension(path)` — cheap pre-filter for drag-and-drop.
 - Module map: `lib.rs` (pipeline + errors), `quality.rs` (tiers),
   `image_codec.rs` (JPEG re-encode, PNG quantization via imagequant+lodepng).
