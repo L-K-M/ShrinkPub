@@ -10,6 +10,8 @@ import type {
 
 // Mirror of `commands::SHRINK_PROGRESS_EVENT` in src-tauri/src/commands.rs.
 const SHRINK_PROGRESS_EVENT = 'shrinkpub://shrink-progress';
+// Mirror of `opened::OPEN_PATHS_EVENT` in src-tauri/src/opened.rs.
+const OPEN_PATHS_EVENT = 'shrinkpub://open-paths';
 
 /** Typed wrapper around the Rust commands — one static method per command. */
 export class TauriService {
@@ -23,6 +25,16 @@ export class TauriService {
     quality: QualityTier
   ): Promise<ShrinkOutcome> {
     return await invoke('shrink_epub_file', { jobId, path, quality });
+  }
+
+  static async takeOpenedPaths(): Promise<string[]> {
+    return await invoke('take_opened_paths');
+  }
+
+  static async listenOpenPaths(handler: () => void): Promise<UnlistenFn> {
+    return await listen(OPEN_PATHS_EVENT, () => {
+      handler();
+    });
   }
 
   static async listenShrinkProgress(

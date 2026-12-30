@@ -45,7 +45,9 @@ npm run tauri dev
 npm run tauri build
 ```
 
-The built bundles land in `src-tauri/target/release/bundle/`.
+The built bundles land in `src-tauri/target/release/bundle/`. In the installed
+app, opening an `.epub` from the file manager or passing it on the command line
+adds it to the window.
 
 ## Command line
 
