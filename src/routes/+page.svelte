@@ -77,10 +77,20 @@
       }
     });
 
+    const unlistenOpen = TauriService.listenOpenPaths(() => {
+      void takeOpenedPaths();
+    });
+    // Drain paths passed on launch after the listener is in place, so a file
+    // opened before the page loaded is not missed.
+    void unlistenOpen.then(() => {
+      void takeOpenedPaths();
+    });
+
     return () => {
       unlistenFocus.then((fn) => fn());
       unlistenProgress.then((fn) => fn());
       unlistenDrop.then((fn) => fn());
+      unlistenOpen.then((fn) => fn());
     };
   });
 
@@ -108,6 +118,15 @@
       systemColors = await TauriService.getSystemColors();
     } catch {
       systemColors = null;
+    }
+  }
+
+  async function takeOpenedPaths() {
+    try {
+      const paths = await TauriService.takeOpenedPaths();
+      if (paths.length > 0) await addPaths(paths);
+    } catch (error) {
+      notifications.add(error instanceof Error ? error.message : String(error), 'error');
     }
   }
 
