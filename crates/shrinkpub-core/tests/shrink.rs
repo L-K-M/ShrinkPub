@@ -268,6 +268,79 @@ fn images_that_would_grow_are_kept_byte_identical() {
 }
 
 #[test]
+fn images_with_trailing_bytes_still_shrink() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut jpeg = jpeg_bytes(&photo_like(320, 240), 95);
+    jpeg.extend_from_slice(b"\r\n\0trailing scanner padding");
+    let mut png = chart_png_bytes(200, 200);
+    png.extend_from_slice(b"trailing bytes after IEND");
+    let input = dir.path().join("Trailing.epub");
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/photo.jpg",
+                data: jpeg,
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/chart.png",
+                data: png,
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+
+    assert_eq!(report.images_recompressed, 2);
+    assert_eq!(report.images_kept, 0);
+    assert!(report.output_bytes < report.input_bytes);
+}
+
+#[test]
+fn truncated_images_are_kept_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole_jpeg = jpeg_bytes(&photo_like(320, 240), 90);
+    let cut_jpeg = whole_jpeg[..whole_jpeg.len() - 24].to_vec();
+    let whole_png = chart_png_bytes(200, 200);
+    let cut_png = whole_png[..whole_png.len() - 8].to_vec();
+    let input = dir.path().join("Cut.epub");
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/cut.jpg",
+                data: cut_jpeg.clone(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/cut.png",
+                data: cut_png.clone(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Medium, |_| {}).unwrap();
+
+    assert_eq!(report.images_recompressed, 0);
+    assert_eq!(report.images_kept, 2);
+    assert_eq!(entry_bytes(&report.output_path, "OEBPS/cut.jpg"), cut_jpeg);
+    assert_eq!(entry_bytes(&report.output_path, "OEBPS/cut.png"), cut_png);
+}
+
+#[test]
 fn unquantizable_pngs_are_kept_at_high_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let noise = noise_png_bytes(300, 300);
