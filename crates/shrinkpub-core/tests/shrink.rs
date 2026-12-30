@@ -268,6 +268,34 @@ fn images_that_would_grow_are_kept_byte_identical() {
 }
 
 #[test]
+fn tiny_savings_are_not_worth_recompressing() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = jpeg_bytes(&photo_like(32, 32), 95);
+    let input = dir.path().join("Small.epub");
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/small.jpg",
+                data: small.clone(),
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::VeryHigh, |_| {}).unwrap();
+
+    assert_eq!(report.images_recompressed, 0);
+    assert_eq!(report.images_kept, 1);
+    assert_eq!(entry_bytes(&report.output_path, "OEBPS/small.jpg"), small);
+}
+
+#[test]
 fn unquantizable_pngs_are_kept_at_high_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let noise = noise_png_bytes(300, 300);
