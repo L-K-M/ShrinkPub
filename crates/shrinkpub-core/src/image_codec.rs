@@ -450,6 +450,49 @@ mod tests {
         }
     }
 
+    fn test_noise(width: u32, height: u32) -> DynamicImage {
+        let mut state = 0x2545_F491u32;
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |_, _| {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 24) as u8
+            };
+            image::Rgb([next(), next(), next()])
+        }))
+    }
+
+    /// Both ways of writing hold the same coefficients, so a mistake in the
+    /// rewritten scan would show as a different pixel.
+    #[test]
+    fn interleaving_changes_no_pixel() {
+        for (width, height) in [(1, 1), (7, 9), (16, 16), (17, 33), (250, 190), (333, 97)] {
+            for picture in [
+                test_colour(width, height),
+                test_smooth(width, height),
+                test_noise(width, height),
+            ] {
+                let rgb = picture.to_rgb8();
+                for sampling in [SamplingFactor::F_1_1, SamplingFactor::F_2_2] {
+                    for quality in [30, 70, 95] {
+                        let three_scans =
+                            encode_jpeg_variant(&rgb, quality, sampling, true).unwrap();
+                        let interleaved =
+                            crate::jpeg_interleave::interleave_three_scans(&three_scans).unwrap();
+                        let standard = encode_jpeg_variant(&rgb, quality, sampling, false).unwrap();
+                        assert_eq!(jpeg_sos_component_counts(&interleaved), Some(vec![3]));
+                        assert!(
+                            image::load_from_memory(&interleaved).unwrap()
+                                == image::load_from_memory(&standard).unwrap(),
+                            "{width}x{height} at {quality}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn written_jpegs_have_one_interleaved_scan_and_roundtrip() {
         let sizes = [

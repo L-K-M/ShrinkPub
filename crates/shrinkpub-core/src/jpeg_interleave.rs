@@ -2,24 +2,17 @@
 //! Huffman tables are enabled) into one interleaved baseline scan.
 //!
 //! The coded AC bits are kept verbatim; only the DC differences are coded
-//! again in MCU order with the standard DC tables. Anything unexpected in the
-//! input returns `None`, and the caller falls back to rewriting the picture
-//! with standard tables in one interleaved scan.
+//! again in MCU order, with tables made for this picture. Anything unexpected
+//! in the input returns `None`, and the caller falls back to rewriting the
+//! picture with standard tables in one interleaved scan.
 
 const MAX_COMPONENTS: usize = 3;
 
-const STD_DC_LUMA_LENGTHS: [u8; 16] = [
-    0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-const STD_DC_LUMA_VALUES: [u8; 12] = [
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
-];
-const STD_DC_CHROMA_LENGTHS: [u8; 16] = [
-    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-const STD_DC_CHROMA_VALUES: [u8; 12] = [
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
-];
+/// Categories of DC differences in a picture with eight bits per sample.
+const DC_CATEGORIES: usize = 12;
+
+/// AC symbol for "only zeros from here on".
+const END_OF_BLOCK: u8 = 0x00;
 
 #[derive(Clone)]
 struct Huffman {
@@ -136,14 +129,7 @@ impl<'a> BitReader<'a> {
         Some(bit)
     }
     fn peek_bits(&self, count: u8) -> Option<u32> {
-        if usize::from(count) > self.remaining() {
-            return None;
-        }
-        let mut value = 0u32;
-        for offset in 0..usize::from(count) {
-            value = (value << 1) | self.bit_at(self.bit_pos + offset)?;
-        }
-        Some(value)
+        bits_from_bytes(self.data, self.bit_pos, usize::from(count))
     }
     fn read_bits(&mut self, count: u8) -> Option<u32> {
         let value = self.peek_bits(count)?;
@@ -268,6 +254,13 @@ struct Block {
     dc: i32,
     ac_start: usize,
     ac_end: usize,
+}
+
+/// One block of the interleaved scan. Blocks beyond the picture have no AC bits.
+struct Step {
+    component: usize,
+    difference: i32,
+    ac: Option<(usize, usize)>,
 }
 
 struct Component {
@@ -499,7 +492,7 @@ pub(crate) fn interleave_three_scans(data: &[u8]) -> Option<Vec<u8>> {
             let mut position = 1usize;
             while position < 64 {
                 let symbol = ac_table.decode(&mut reader)?;
-                if symbol == 0x00 {
+                if symbol == END_OF_BLOCK {
                     break;
                 }
                 if symbol == 0xF0 {
@@ -535,8 +528,6 @@ pub(crate) fn interleave_three_scans(data: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    let luma_dc = Huffman::new(STD_DC_LUMA_LENGTHS, STD_DC_LUMA_VALUES.to_vec())?;
-    let chroma_dc = Huffman::new(STD_DC_CHROMA_LENGTHS, STD_DC_CHROMA_VALUES.to_vec())?;
     let luma_ac = dht[1][0].as_ref()?;
     let chroma_ac = dht[1][1].as_ref()?;
     if components[0].ac_table != 0
@@ -548,17 +539,54 @@ pub(crate) fn interleave_three_scans(data: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    if luma_ac.code_for(0x00).is_none() || chroma_ac.code_for(0x00).is_none() {
-        return None;
-    }
 
-    let mut out = Vec::new();
+    // The blocks in the order of the interleaved scan. The DC differences
+    // follow from it, and with them the best code for each DC table.
+    let max_h = usize::from(max_h);
+    let max_v = usize::from(max_v);
+    let mcu_cols = width.div_ceil(8 * max_h);
+    let mcu_rows = height.div_ceil(8 * max_v);
+    let mut steps = Vec::with_capacity(mcu_cols * mcu_rows * (max_h * max_v + 2));
+    let mut category_counts = [[0u32; DC_CATEGORIES]; 2];
+    let mut previous_dc = [0i32; MAX_COMPONENTS];
+    for mcu_y in 0..mcu_rows {
+        for mcu_x in 0..mcu_cols {
+            for (index, component) in components.iter().enumerate() {
+                for v_offset in 0..usize::from(component.v) {
+                    for h_offset in 0..usize::from(component.h) {
+                        let block_x = mcu_x * usize::from(component.h) + h_offset;
+                        let block_y = mcu_y * usize::from(component.v) + v_offset;
+                        // Blocks beyond the picture are cropped away. Keeping the
+                        // DC value and ending the block at once is the cheapest.
+                        let mut step = Step {
+                            component: index,
+                            difference: 0,
+                            ac: None,
+                        };
+                        if block_x < component.cols && block_y < component.rows {
+                            let block = component.blocks.get(block_y * component.cols + block_x)?;
+                            step.difference = block.dc - previous_dc[index];
+                            step.ac = Some((block.ac_start, block.ac_end));
+                            previous_dc[index] = block.dc;
+                        }
+                        let category = usize::from(dc_category(step.difference));
+                        *category_counts[usize::from(component.dc_table)].get_mut(category)? += 1;
+                        steps.push(step);
+                    }
+                }
+            }
+        }
+    }
+    let luma_dc = shortest_dc_table(&category_counts[0])?;
+    let chroma_dc = shortest_dc_table(&category_counts[1])?;
+
+    let mut out = Vec::with_capacity(data.len());
     out.extend_from_slice(&[0xFF, 0xD8]);
     out.extend_from_slice(&prefix);
-    write_dht(&mut out, 0, 0, &luma_dc)?;
-    write_dht(&mut out, 1, 0, luma_ac)?;
-    write_dht(&mut out, 0, 1, &chroma_dc)?;
-    write_dht(&mut out, 1, 1, chroma_ac)?;
+    write_dht(&mut out, 0, 0, &luma_dc);
+    write_dht(&mut out, 1, 0, luma_ac);
+    write_dht(&mut out, 0, 1, &chroma_dc);
+    write_dht(&mut out, 1, 1, chroma_ac);
 
     // One interleaved SOS for all three components.
     let mut sos = vec![MAX_COMPONENTS as u8];
@@ -571,47 +599,65 @@ pub(crate) fn interleave_three_scans(data: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&((sos.len() + 2) as u16).to_be_bytes());
     out.extend_from_slice(&sos);
 
-    let max_h = usize::from(max_h);
-    let max_v = usize::from(max_v);
-    let mcu_cols = width.div_ceil(8 * max_h);
-    let mcu_rows = height.div_ceil(8 * max_v);
     let mut writer = BitWriter::new();
-    let mut previous_dc = [0i32; MAX_COMPONENTS];
-
-    for mcu_y in 0..mcu_rows {
-        for mcu_x in 0..mcu_cols {
-            for (index, component) in components.iter().enumerate() {
-                let dc_table = if index == 0 { &luma_dc } else { &chroma_dc };
-                let ac_table = if index == 0 { luma_ac } else { chroma_ac };
-                for v_offset in 0..usize::from(component.v) {
-                    for h_offset in 0..usize::from(component.h) {
-                        let block_x = mcu_x * usize::from(component.h) + h_offset;
-                        let block_y = mcu_y * usize::from(component.v) + v_offset;
-                        if block_x < component.cols && block_y < component.rows {
-                            let block = component.blocks.get(block_y * component.cols + block_x)?;
-                            write_dc(&mut writer, block.dc - previous_dc[index], dc_table)?;
-                            previous_dc[index] = block.dc;
-                            writer.write_bits_from(
-                                &component.scan_data,
-                                block.ac_start,
-                                block.ac_end,
-                            )?;
-                        } else {
-                            // Padding blocks beyond the image only affect cropped
-                            // pixels; a zero block is valid and cheap.
-                            write_dc(&mut writer, -previous_dc[index], dc_table)?;
-                            previous_dc[index] = 0;
-                            let (len, code) = ac_table.code_for(0x00)?;
-                            writer.write_bits(u32::from(code), len);
-                        }
-                    }
-                }
+    for step in &steps {
+        let (dc_table, ac_table) = if step.component == 0 {
+            (&luma_dc, luma_ac)
+        } else {
+            (&chroma_dc, chroma_ac)
+        };
+        write_dc(&mut writer, step.difference, dc_table)?;
+        let component = &components[step.component];
+        match (step.ac, ac_table.code_for(END_OF_BLOCK)) {
+            (Some((start, end)), _) => {
+                writer.write_bits_from(&component.scan_data, start, end)?;
+            }
+            (None, Some((len, code))) => writer.write_bits(u32::from(code), len),
+            // A picture so detailed that no block ends early has no code for
+            // it. The AC values of any other block will do beyond the picture.
+            (None, None) => {
+                let block = component.blocks.first()?;
+                writer.write_bits_from(&component.scan_data, block.ac_start, block.ac_end)?;
             }
         }
     }
     out.extend_from_slice(&writer.finish());
     out.extend_from_slice(&[0xFF, 0xD9]);
     Some(out)
+}
+
+/// The shortest code for DC categories that occur this often (Annex K.2 of the
+/// JPEG standard). One code of the greatest length stays unused, because no
+/// code may consist of ones only. Twelve categories need at most twelve bits.
+fn shortest_dc_table(counts: &[u32; DC_CATEGORIES]) -> Option<Huffman> {
+    const UNUSED: usize = DC_CATEGORIES;
+    let mut groups: Vec<(u64, Vec<usize>)> = (0..DC_CATEGORIES)
+        .filter(|&category| counts[category] > 0)
+        .map(|category| (u64::from(counts[category]), vec![category]))
+        .collect();
+    groups.push((0, vec![UNUSED]));
+    let mut code_lengths = [0usize; DC_CATEGORIES + 1];
+    while groups.len() > 1 {
+        groups.sort_by_key(|group| std::cmp::Reverse(group.0));
+        let (rarest, mut members) = groups.pop()?;
+        let (next, others) = groups.pop()?;
+        members.extend(others);
+        for &member in &members {
+            code_lengths[member] += 1;
+        }
+        groups.push((rarest + next, members));
+    }
+    let mut lengths = [0u8; 16];
+    let mut values = Vec::new();
+    for (index, length) in lengths.iter_mut().enumerate() {
+        for (category, &code_length) in code_lengths[..DC_CATEGORIES].iter().enumerate() {
+            if code_length == index + 1 {
+                *length += 1;
+                values.push(category as u8);
+            }
+        }
+    }
+    Huffman::new(lengths, values)
 }
 
 fn parse_dht(payload: &[u8], dht: &mut [[Option<Huffman>; 4]; 2]) -> Option<()> {
@@ -636,31 +682,77 @@ fn parse_dht(payload: &[u8], dht: &mut [[Option<Huffman>; 4]; 2]) -> Option<()> 
     Some(())
 }
 
-fn write_dht(out: &mut Vec<u8>, class: u8, id: u8, table: &Huffman) -> Option<()> {
+fn write_dht(out: &mut Vec<u8>, class: u8, id: u8, table: &Huffman) {
     let length = 1 + 16 + table.values.len();
     out.extend_from_slice(&[0xFF, 0xC4]);
     out.extend_from_slice(&((length + 2) as u16).to_be_bytes());
     out.push((class << 4) | id);
     out.extend_from_slice(&table.lengths);
     out.extend_from_slice(&table.values);
-    Some(())
+}
+
+/// Number of bits a DC difference needs.
+fn dc_category(difference: i32) -> u8 {
+    (u32::BITS - difference.unsigned_abs().leading_zeros()) as u8
 }
 
 fn write_dc(writer: &mut BitWriter, difference: i32, table: &Huffman) -> Option<()> {
-    let (category, value) = if difference == 0 {
-        (0u8, 0u32)
+    let category = dc_category(difference);
+    // A negative difference is written as its value minus one, in the lowest bits.
+    let value = if difference < 0 {
+        difference - 1
     } else {
-        let magnitude = difference.unsigned_abs();
-        let category = (32 - magnitude.leading_zeros()) as u8;
-        let value = if difference > 0 {
-            difference as u32
-        } else {
-            ((difference - 1) as u32) & ((1u32 << category) - 1)
-        };
-        (category, value)
+        difference
     };
     let (len, code) = table.code_for(category)?;
     writer.write_bits(u32::from(code), len);
-    writer.write_bits(value, category);
+    writer.write_bits(value as u32, category);
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_lengths(table: &Huffman) -> Vec<(u8, u8)> {
+        (0..DC_CATEGORIES as u8)
+            .filter_map(|category| table.code_for(category).map(|(len, _)| (category, len)))
+            .collect()
+    }
+
+    #[test]
+    fn frequent_dc_categories_get_short_codes_and_no_code_is_all_ones() {
+        // A mostly blank page: nearly every block is like the one before it.
+        let mut counts = [0u32; DC_CATEGORIES];
+        counts[0] = 9000;
+        counts[3] = 400;
+        counts[5] = 300;
+        counts[9] = 2;
+        let table = shortest_dc_table(&counts).unwrap();
+        assert_eq!(code_lengths(&table), [(0, 1), (3, 2), (5, 3), (9, 4)]);
+
+        // Rarer and rarer categories make the longest codes there can be.
+        for (category, count) in counts.iter_mut().enumerate() {
+            *count = 1 << (2 * category);
+        }
+        let table = shortest_dc_table(&counts).unwrap();
+        assert_eq!(table.code_for(11).unwrap().0, 1);
+        assert_eq!(table.code_for(0).unwrap().0, 12);
+
+        for counts in [[0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], counts] {
+            let table = shortest_dc_table(&counts).unwrap();
+            for (_, (len, code)) in (0..DC_CATEGORIES as u8)
+                .filter_map(|category| table.code_for(category).map(|code| (category, code)))
+            {
+                assert_ne!(u32::from(code), (1u32 << len) - 1, "{len} bits of ones");
+            }
+        }
+    }
+
+    #[test]
+    fn files_that_are_not_three_scans_are_refused() {
+        assert!(interleave_three_scans(b"").is_none());
+        assert!(interleave_three_scans(&[0xFF, 0xD8, 0xFF, 0xD9]).is_none());
+        assert!(interleave_three_scans(b"\x89PNG\r\n").is_none());
+    }
 }
