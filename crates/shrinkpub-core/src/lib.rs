@@ -26,11 +26,12 @@ mod quality;
 pub use quality::Quality;
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+use image::ImageReader;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -42,9 +43,14 @@ const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 /// Keep the worker pool bounded even on machines with many cores.
 const MAX_WORKERS: usize = 8;
 
-/// Upper bound on image input bytes held for one parallel batch. It limits
-/// memory without ever depending on how many cores are available.
-const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on decoded picture pixels held for one parallel batch. It
+/// limits memory without ever depending on how many cores are available; one
+/// picture is always allowed even if it alone exceeds this.
+const MAX_BATCH_PIXELS: u64 = 64_000_000;
+
+/// Enough bytes from the start of an entry to read its image dimensions
+/// without decoding the pixels.
+const DIMENSION_PREFIX_BYTES: u64 = 64 * 1024;
 
 const EPUB_MIMETYPE: &str = "application/epub+zip";
 
@@ -278,6 +284,9 @@ enum PlannedEntry {
     Plain {
         name: String,
     },
+    UnreadableImage {
+        name: String,
+    },
     Image {
         name: String,
         kind: image_codec::ImageKind,
@@ -290,9 +299,33 @@ impl PlannedEntry {
         match self {
             PlannedEntry::Mimetype { name }
             | PlannedEntry::Plain { name }
+            | PlannedEntry::UnreadableImage { name }
             | PlannedEntry::Image { name, .. } => name,
         }
     }
+}
+
+/// Decoded pixel count from the entry's header only (no pixel decoding).
+/// Unknown dimensions are treated as a full budget so such a picture gets a
+/// batch of its own instead of being grouped with others.
+fn image_pixels<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>, index: usize) -> u64 {
+    let Ok(mut entry) = archive.by_index(index) else {
+        return MAX_BATCH_PIXELS;
+    };
+    let mut prefix = Vec::new();
+    if (&mut entry)
+        .take(DIMENSION_PREFIX_BYTES)
+        .read_to_end(&mut prefix)
+        .is_err()
+    {
+        return MAX_BATCH_PIXELS;
+    }
+    ImageReader::new(Cursor::new(prefix))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .map(|(width, height)| u64::from(width).saturating_mul(u64::from(height)))
+        .unwrap_or(MAX_BATCH_PIXELS)
 }
 
 struct ImageJob<'a> {
@@ -321,34 +354,39 @@ fn write_shrunk<R: Read + std::io::Seek>(
     writer.write_all(EPUB_MIMETYPE.as_bytes())?;
 
     let total = archive.len();
-    let batch_limit = workers.max(1);
+    let max_pictures = workers.max(1);
     let mut index = 0;
     while index < total {
         let batch_start = index;
         let mut batch: Vec<PlannedEntry> = Vec::new();
-        let mut batch_bytes = 0usize;
+        let mut picture_count = 0usize;
+        let mut batch_pixels = 0u64;
 
-        while index < total && batch.len() < batch_limit {
-            let (name, is_image_file, declared_size) = {
+        while index < total {
+            let (name, is_image_file) = {
                 let raw = archive.by_index_raw(index)?;
                 let name = raw.name()?.into_owned();
                 let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
-                (name, is_image_file, raw.size())
+                (name, is_image_file)
             };
 
-            if is_image_file
-                && !batch.is_empty()
-                && batch_bytes.saturating_add(declared_size as usize) > MAX_BATCH_BYTES
-            {
+            // Only pictures count toward the worker batch; text entries are
+            // just names and can sit between pictures without idling a worker.
+            if is_image_file && picture_count >= max_pictures {
                 break;
             }
 
             if name == "mimetype" {
                 batch.push(PlannedEntry::Mimetype { name });
             } else if is_image_file {
+                let pixels = image_pixels(archive, index);
+                if picture_count > 0 && batch_pixels.saturating_add(pixels) > MAX_BATCH_PIXELS {
+                    break;
+                }
                 match read_entry(archive, index) {
                     Some(original) => {
-                        batch_bytes = batch_bytes.saturating_add(original.len());
+                        batch_pixels = batch_pixels.saturating_add(pixels);
+                        picture_count += 1;
                         let kind = image_codec::image_kind(&name).expect("checked above");
                         batch.push(PlannedEntry::Image {
                             name,
@@ -357,7 +395,10 @@ fn write_shrunk<R: Read + std::io::Seek>(
                         });
                     }
                     // Unreadable or oversized images are copied raw on write.
-                    None => batch.push(PlannedEntry::Plain { name }),
+                    None => {
+                        picture_count += 1;
+                        batch.push(PlannedEntry::UnreadableImage { name });
+                    }
                 }
             } else {
                 batch.push(PlannedEntry::Plain { name });
@@ -393,6 +434,11 @@ fn write_shrunk<R: Read + std::io::Seek>(
                 PlannedEntry::Plain { .. } => {
                     let raw = archive.by_index_raw(entry_index)?;
                     writer.raw_copy_file(raw)?;
+                }
+                PlannedEntry::UnreadableImage { .. } => {
+                    let raw = archive.by_index_raw(entry_index)?;
+                    writer.raw_copy_file(raw)?;
+                    outcome.images_kept += 1;
                 }
                 PlannedEntry::Image { original, .. } => {
                     let re = recompressed.next().expect("one result per image");
