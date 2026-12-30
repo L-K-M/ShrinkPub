@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -77,7 +77,10 @@
       }
     });
 
+    window.addEventListener('keydown', handleKeydown);
+
     return () => {
+      window.removeEventListener('keydown', handleKeydown);
       unlistenFocus.then((fn) => fn());
       unlistenProgress.then((fn) => fn());
       unlistenDrop.then((fn) => fn());
@@ -118,6 +121,44 @@
     });
     if (!selected) return;
     await addPaths(Array.isArray(selected) ? selected : [selected]);
+  }
+
+  function isTypingTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isContentEditable) return true;
+    return target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]') !== null;
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return;
+    const mod = event.metaKey || event.ctrlKey;
+    if (mod && !event.altKey && !event.shiftKey) {
+      if (event.key.toLowerCase() === 'o' || event.code === 'KeyO') {
+        event.preventDefault();
+        void chooseFiles();
+        return;
+      }
+      if (event.key === ',' || event.code === 'Comma') {
+        event.preventDefault();
+        settingsOpen = true;
+        return;
+      }
+    }
+    if ((event.key === 'Delete' || event.key === 'Backspace') && !mod && !event.altKey) {
+      if (isTypingTarget(event.target)) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const row = target?.closest<HTMLElement>('[data-job-id]');
+      if (!row?.dataset.jobId) return;
+      event.preventDefault();
+      void removeJob(row.dataset.jobId);
+    }
+  }
+
+  function handleContentDoubleClick(event: MouseEvent) {
+    if (event.defaultPrevented) return;
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    if (target?.closest('button, select, input, textarea, a, li, [role="dialog"]')) return;
+    void chooseFiles();
   }
 
   async function addPaths(paths: string[]) {
@@ -194,8 +235,17 @@
     void runJob(job.id);
   }
 
-  function removeJob(jobId: string) {
+  async function removeJob(jobId: string) {
+    const index = jobs.findIndex((job) => job.id === jobId);
+    if (index < 0) return;
     jobs = jobs.filter((job) => job.id !== jobId);
+    await tick();
+    const next = jobs[Math.min(index, jobs.length - 1)];
+    if (next) {
+      document.querySelector<HTMLElement>(`[data-job-id="${CSS.escape(next.id)}"]`)?.focus();
+    } else {
+      document.querySelector<HTMLElement>('.empty-state button')?.focus();
+    }
   }
 
   function clearFinished() {
@@ -256,18 +306,20 @@
   />
 
   {#if !isWindowShaded}
-    <main class="content">
+    <main class="content" ondblclick={handleContentDoubleClick}>
       {#if jobs.length === 0}
         <div class="empty-state">
           <div class="arrow" aria-hidden="true">⇩</div>
           <p class="headline">Bring out your EPUBs!</p>
-          <p class="subline">Drop .epub files anywhere in this window, or</p>
-          <Button onclick={chooseFiles}>Choose Files…</Button>
+          <p class="subline">Drop .epub files anywhere in this window, double-click here, or</p>
+          <Button onclick={chooseFiles} title="Choose EPUB files (Ctrl/Cmd+O)">Choose Files…</Button>
         </div>
       {:else}
         <ul class="file-list">
           {#each jobs as job (job.id)}
-            <li class="file-row" class:failed={job.status === 'error'}>
+            <!-- A focusable row so Delete/Backspace can remove the focused book. -->
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <li class="file-row" class:failed={job.status === 'error'} data-job-id={job.id} tabindex="0">
               <span class="file-icon"><ArchiveFileIcon size={28} alt="" /></span>
               <span class="texts">
                 <span class="file-name" title={job.path}>{job.name}</span>
@@ -301,7 +353,7 @@
                 {#if job.status === 'done'}
                   <Button onclick={() => revealOutput(job)}>Show</Button>
                 {/if}
-                <Button variant="icon" onclick={() => removeJob(job.id)} title="Remove from list">
+                <Button variant="icon" onclick={() => void removeJob(job.id)} title="Remove from list (Delete/Backspace)">
                   <TrashIcon size={16} alt="Remove" />
                 </Button>
               </span>
@@ -309,7 +361,7 @@
           {/each}
         </ul>
         <div class="list-actions">
-          <Button onclick={chooseFiles}>Add Files…</Button>
+          <Button onclick={chooseFiles} title="Add EPUB files (Ctrl/Cmd+O)">Add Files…</Button>
           <Button onclick={clearFinished} disabled={jobs.every((job) => job.status === 'working')}>
             Clear Finished
           </Button>
@@ -318,7 +370,7 @@
     </main>
 
     <footer class="settings-bar">
-      <Button onclick={() => (settingsOpen = true)}>Settings…</Button>
+      <Button onclick={() => (settingsOpen = true)} title="Settings (Ctrl/Cmd+,)">Settings…</Button>
       {#if doneCount > 0 && totalSaved > 0}
         <span class="summary">Saved {formatBytes(totalSaved)} across {doneCount} {doneCount === 1 ? 'book' : 'books'}</span>
       {/if}
@@ -413,6 +465,11 @@
     gap: 10px;
     padding: 8px 12px;
     border-bottom: 1px solid color-mix(in srgb, var(--system7-color-ink, #000) 15%, transparent);
+  }
+
+  .file-row:focus {
+    outline: 2px dotted var(--system7-color-ink, #000);
+    outline-offset: -3px;
   }
 
   .file-icon {

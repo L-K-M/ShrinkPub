@@ -95,7 +95,10 @@ Frontend structure: all UI in `src/routes/+page.svelte` (Svelte 5 runes);
 `src/lib/updateChecker.ts` + `components/UpdateNotice.svelte` (update notice);
 `src/lib/util/` (notifications re-export, byte/percent formatting).
 localStorage keys are namespaced `shrinkpub.*` (currently `shrinkpub.quality` —
-the default tier applied to newly added books).
+the default tier applied to newly added books). Keyboard shortcuts in the page:
+`Cmd/Ctrl+O` chooses files, `Cmd/Ctrl+,` opens Settings, `Delete`/`Backspace`
+removes the focused row and moves focus to the next row; double-clicking empty
+content chooses files. Rows carry `data-job-id` and are focusable.
 
 ## system7-ui Integration
 
