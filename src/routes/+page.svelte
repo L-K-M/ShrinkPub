@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
-  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window';
   import {
     ArchiveFileIcon,
     Button,
@@ -49,7 +49,44 @@
       .filter((job) => job.status === 'done' && job.outcome)
       .reduce((sum, job) => sum + Math.max(0, job.outcome!.input_bytes - job.outcome!.output_bytes), 0)
   );
-  const doneCount = $derived(jobs.filter((job) => job.status === 'done').length);
+  const doneJobs = $derived(jobs.filter((job) => job.status === 'done' && job.outcome));
+  const failedCount = $derived(jobs.filter((job) => job.status === 'error').length);
+  const activeCount = $derived(
+    jobs.filter((job) => String(job.status) === 'working' || String(job.status) === 'queued').length
+  );
+  const summaryPrefix = $derived.by(() => {
+    const parts: string[] = [];
+    if (doneJobs.length > 0) {
+      const input = doneJobs.reduce((sum, job) => sum + job.outcome!.input_bytes, 0);
+      const output = doneJobs.reduce((sum, job) => sum + job.outcome!.output_bytes, 0);
+      const saving = formatSaving(input, output);
+      const books = `${doneJobs.length} ${doneJobs.length === 1 ? 'book' : 'books'}`;
+      if (totalSaved > 0) {
+        parts.push(`Saved ${formatBytes(totalSaved)}${saving ? ` (${saving})` : ''} across ${books}`);
+      } else {
+        parts.push(`${books} finished, nothing saved`);
+      }
+    }
+    if (activeCount > 0) parts.push(`${activeCount} shrinking…`);
+    return parts.join(' · ');
+  });
+  const summary = $derived.by(() => {
+    const parts: string[] = [];
+    if (summaryPrefix) parts.push(summaryPrefix);
+    if (failedCount > 0) parts.push(`${failedCount} failed`);
+    return parts.join(' · ');
+  });
+
+  // Call for attention once when a batch finishes while the window is in the
+  // background, so the result does not go unnoticed behind other windows.
+  let hadActiveJobs = false;
+  $effect(() => {
+    const active = activeCount > 0;
+    if (hadActiveJobs && !active && !windowFocused) {
+      void appWindow.requestUserAttention(UserAttentionType.Informational).catch(() => {});
+    }
+    hadActiveJobs = active;
+  });
 
   onMount(() => {
     loadPersistedQuality();
@@ -176,7 +213,6 @@
     } catch (error) {
       job.error = error instanceof Error ? error.message : String(error);
       job.status = 'error';
-      notifications.add(`${job.name}: ${job.error}`, 'error');
     } finally {
       job.progress = null;
     }
@@ -202,6 +238,16 @@
     jobs = jobs.filter((job) => job.status === 'working');
   }
 
+  async function focusFirstFailed() {
+    const firstFailed = jobs.find((job) => job.status === 'error');
+    if (!firstFailed) return;
+    await tick();
+    const row = document.querySelector<HTMLElement>(`[data-job-id="${CSS.escape(firstFailed.id)}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: 'center' });
+    row.focus();
+  }
+
   async function revealOutput(job: ShrinkJob) {
     if (!job.outcome) return;
     try {
@@ -211,12 +257,38 @@
     }
   }
 
+  function plural(count: number, noun: string): string {
+    return `${count} ${noun}${count === 1 ? '' : 's'}`;
+  }
+
+  function progressText(progress: ShrinkJob['progress']): string {
+    if (!progress || progress.total <= 0) return 'Starting…';
+    const percent = Math.min(
+      100,
+      Math.max(1, Math.round(((progress.index + 1) / progress.total) * 100))
+    );
+    return `Shrinking… ${percent}%`;
+  }
+
   function jobDetail(job: ShrinkJob): string {
     if (job.status === 'done' && job.outcome) {
-      const saving = formatSaving(job.outcome.input_bytes, job.outcome.output_bytes);
-      const sizes = `${formatBytes(job.outcome.input_bytes)} → ${formatBytes(job.outcome.output_bytes)}`;
-      const images = `${job.outcome.images_recompressed} images recompressed`;
-      return saving ? `${sizes} · saved ${saving} · ${images}` : `${sizes} · nothing saved · ${images}`;
+      const { input_bytes, output_bytes, images_recompressed, images_kept } = job.outcome;
+      const sizes = `${formatBytes(input_bytes)} → ${formatBytes(output_bytes)}`;
+      const saving = formatSaving(input_bytes, output_bytes);
+      if (saving) {
+        let images: string;
+        if (images_recompressed > 0) {
+          images = `${plural(images_recompressed, 'image')} smaller`;
+          if (images_kept > 0) images += `, ${images_kept} unchanged`;
+        } else if (images_kept > 0) {
+          images = `${plural(images_kept, 'image')} kept as is`;
+        } else {
+          images = 'no images to shrink';
+        }
+        return `${sizes} · saved ${saving} · ${images}`;
+      }
+      if (output_bytes <= input_bytes) return `${sizes} · already as small as it gets`;
+      return `${sizes} · nothing saved`;
     }
     if (job.status === 'error' && job.error) {
       return job.error;
@@ -267,7 +339,7 @@
       {:else}
         <ul class="file-list">
           {#each jobs as job (job.id)}
-            <li class="file-row" class:failed={job.status === 'error'}>
+            <li class="file-row" class:failed={job.status === 'error'} data-job-id={job.id} tabindex="-1">
               <span class="file-icon"><ArchiveFileIcon size={28} alt="" /></span>
               <span class="texts">
                 <span class="file-name" title={job.path}>{job.name}</span>
@@ -280,7 +352,7 @@
                       indeterminate={!job.progress}
                       ariaLabel={`Shrinking ${job.name}`}
                     />
-                    <span class="meta">{job.progress ? job.progress.entry_name : 'Starting…'}</span>
+                    <span class="meta">{progressText(job.progress)}</span>
                   </span>
                 {:else}
                   <span class="meta" class:error-text={job.status === 'error'}>{jobDetail(job)}</span>
@@ -319,8 +391,21 @@
 
     <footer class="settings-bar">
       <Button onclick={() => (settingsOpen = true)}>Settings…</Button>
-      {#if doneCount > 0 && totalSaved > 0}
-        <span class="summary">Saved {formatBytes(totalSaved)} across {doneCount} {doneCount === 1 ? 'book' : 'books'}</span>
+      {#if summary}
+        <span class="summary" title={summary}>
+          {#if summaryPrefix}
+            <span class="summary-text">{summaryPrefix}</span>
+            {#if failedCount > 0}<span class="summary-sep"> · </span>{/if}
+          {/if}
+          {#if failedCount > 0}
+            <button
+              type="button"
+              class="failed-link"
+              onclick={focusFirstFailed}
+              title="Scroll to the first failed book">{failedCount} failed</button
+            >
+          {/if}
+        </span>
       {/if}
     </footer>
   {/if}
@@ -415,6 +500,11 @@
     border-bottom: 1px solid color-mix(in srgb, var(--system7-color-ink, #000) 15%, transparent);
   }
 
+  .file-row:focus {
+    outline: 2px dotted var(--system7-color-ink, #000);
+    outline-offset: -3px;
+  }
+
   .file-icon {
     flex: none;
     line-height: 0;
@@ -498,10 +588,40 @@
 
   .summary {
     margin-left: auto;
+    display: flex;
+    align-items: center;
+    min-width: 0;
     font-size: 18px;
     opacity: 0.75;
     white-space: nowrap;
+  }
+
+  .summary-text {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .summary-sep {
+    white-space: pre;
+  }
+
+  .failed-link {
+    flex: none;
+    appearance: none;
+    padding: 0 2px;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .failed-link:focus {
+    outline: 2px dotted var(--system7-color-ink, #000);
+    outline-offset: 2px;
   }
 </style>
