@@ -1,0 +1,44 @@
+ShrinkPub: licences and source code
+===================================
+
+ShrinkPub's own code
+--------------------
+
+Copyright (c) 2020 L-K-M.
+
+ShrinkPub's own source code is under the MIT licence. The text of that
+licence is in the file LICENSE next to this one.
+
+libimagequant
+-------------
+
+The program contains libimagequant, the image quantizer written by Kornel
+Lesiński for pngquant (the Rust crate "imagequant"; its version is in the
+file Cargo.lock of the source code). It is given under the GNU General
+Public License, version 3 or later.
+
+That licence requires that a program containing libimagequant be given as
+a whole under the same licence. So the program in this package, as a
+whole, is under GPL-3.0-or-later, while its own parts stay under MIT.
+
+libimagequant is derived from older code by Jef Poskanzer and Greg
+Roelofs, which carries its own notice. Both notices and the complete text
+of the GNU General Public License, version 3, are in the file
+libimagequant-COPYRIGHT next to this one.
+
+Source code
+-----------
+
+The GNU General Public License gives everyone who receives this program
+the right to receive its source code too.
+
+The complete source code of this program, together with the files that
+build it, is published at
+
+    https://github.com/L-K-M/ShrinkPub
+
+A release was built from the commit that carries its version number as a
+tag ("v" followed by the number). The release page offers the source of
+every release under "Source code":
+
+    https://github.com/L-K-M/ShrinkPub/releases

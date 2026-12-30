@@ -36,6 +36,12 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "license": "MIT AND GPL-3.0-or-later",
+    "resources": {
+      "../LICENSE": "licenses/LICENSE",
+      "../licenses/LICENCES.txt": "licenses/LICENCES.txt",
+      "../licenses/libimagequant-COPYRIGHT": "licenses/libimagequant-COPYRIGHT"
+    }
   }
 }

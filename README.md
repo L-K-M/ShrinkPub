@@ -55,6 +55,16 @@ The same engine ships as a CLI for batch use:
 cargo run -p shrinkpub-cli -- --quality low Book1.epub Book2.epub
 ```
 
+## Licence
+
+ShrinkPub's own code is under the [MIT licence](./LICENSE).
+
+The ready-made packages also contain libimagequant, the image quantizer of
+pngquant, which is under the GNU General Public License, version 3 or later. A
+program that contains it is given as a whole under that licence. Every package
+carries both licence texts and says where its source code is; see
+[`licenses/`](./licenses/).
+
 ## How it shrinks
 
 EPUBs are zip containers whose weight is almost entirely JPEG/PNG payload.
