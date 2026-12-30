@@ -28,6 +28,8 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -37,6 +39,23 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
 const EPUB_MIMETYPE: &str = "application/epub+zip";
+
+/// Compressible text entries larger than this are left in their original
+/// packing instead of being decompressed into memory for a deflate retry.
+const MAX_TEXT_REWRITE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Entry extensions that are normally plain text and can benefit from a
+/// higher deflate level. Images, fonts, audio and video are not listed.
+const TEXT_EXTENSIONS: [&str; 11] = [
+    "xhtml", "html", "htm", "xml", "opf", "ncx", "css", "svg", "txt", "js", "json",
+];
+
+fn is_text_entry(entry_name: &str) -> bool {
+    let Some(ext) = entry_name.rsplit('.').next() else {
+        return false;
+    };
+    TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+}
 
 /// Emitted once per zip entry as it is about to be processed.
 #[derive(Debug)]
@@ -256,11 +275,19 @@ fn write_shrunk<R: Read + std::io::Seek>(
 
     let total = archive.len();
     for index in 0..total {
-        let (name, is_image_file) = {
+        let (name, is_image_file, is_text_file, source_date, source_mode) = {
             let raw = archive.by_index_raw(index)?;
             let name = raw.name()?.into_owned();
-            let is_image_file = !raw.is_dir() && image_codec::image_kind(&name).is_some();
-            (name, is_image_file)
+            let is_dir = raw.is_dir();
+            let is_image_file = !is_dir && image_codec::image_kind(&name).is_some();
+            let is_text_file = !is_dir && is_text_entry(&name);
+            (
+                name,
+                is_image_file,
+                is_text_file,
+                raw.last_modified(),
+                raw.unix_mode(),
+            )
         };
         progress(Progress {
             index,
@@ -272,6 +299,24 @@ fn write_shrunk<R: Read + std::io::Seek>(
             continue; // already written, canonically
         }
         if !is_image_file {
+            if is_text_file {
+                let source_compressed = archive.by_index_raw(index)?.compressed_size();
+                if let Some(original) = read_entry_limited(archive, index, MAX_TEXT_REWRITE_BYTES) {
+                    if let Some(compressed) = deflate_best(&original) {
+                        if (compressed.len() as u64) < source_compressed {
+                            let options = entry_options(
+                                CompressionMethod::Deflated,
+                                Some(9),
+                                source_date,
+                                source_mode,
+                            );
+                            writer.start_file(&*name, options)?;
+                            writer.write_all(&original)?;
+                            continue;
+                        }
+                    }
+                }
+            }
             let raw = archive.by_index_raw(index)?;
             writer.raw_copy_file(raw)?;
             continue;
@@ -288,8 +333,12 @@ fn write_shrunk<R: Read + std::io::Seek>(
                         // CPU for ~0 gain, so store it.
                         writer.start_file(
                             &*name,
-                            SimpleFileOptions::default()
-                                .compression_method(CompressionMethod::Stored),
+                            entry_options(
+                                CompressionMethod::Stored,
+                                None,
+                                source_date,
+                                source_mode,
+                            ),
                         )?;
                         writer.write_all(&recompressed)?;
                         outcome.images_recompressed += 1;
@@ -319,11 +368,50 @@ fn read_entry<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
 ) -> Option<Vec<u8>> {
-    let mut entry = archive.by_index(index).ok()?;
-    if entry.size() > MAX_IMAGE_BYTES {
+    read_entry_limited(archive, index, MAX_IMAGE_BYTES)
+}
+
+fn read_entry_limited<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    let entry = archive.by_index(index).ok()?;
+    if entry.size() > limit {
         return None;
     }
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::new();
+    entry
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > limit {
+        return None;
+    }
     Some(buf)
+}
+
+fn deflate_best(data: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
+fn entry_options(
+    compression: CompressionMethod,
+    level: Option<i64>,
+    last_modified: Option<zip::DateTime>,
+    unix_mode: Option<u32>,
+) -> SimpleFileOptions {
+    let mut options = SimpleFileOptions::default().compression_method(compression);
+    if let Some(level) = level {
+        options = options.compression_level(Some(level));
+    }
+    if let Some(last_modified) = last_modified {
+        options = options.last_modified_time(last_modified);
+    }
+    if let Some(unix_mode) = unix_mode {
+        options = options.unix_permissions(unix_mode);
+    }
+    options
 }
