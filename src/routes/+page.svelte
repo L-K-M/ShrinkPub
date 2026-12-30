@@ -20,6 +20,7 @@
   import { WindowManager } from '#lib/windowManager.ts';
   import { notifications } from '#lib/util/notifications.ts';
   import { formatBytes, formatSaving } from '#lib/util/format.ts';
+  import { SHORTCUTS } from '#lib/shortcuts.ts';
 
   const QUALITY_OPTIONS: { value: QualityTier; label: string }[] = [
     { value: 'veryhigh', label: 'Very High' },
@@ -311,8 +312,8 @@
         <div class="empty-state">
           <div class="arrow" aria-hidden="true">⇩</div>
           <p class="headline">Bring out your EPUBs!</p>
-          <p class="subline">Drop .epub files anywhere in this window, double-click here, or</p>
-          <Button onclick={chooseFiles} title="Choose EPUB files (Ctrl/Cmd+O)">Choose Files…</Button>
+          <p class="subline">Drop .epub files anywhere in this window, or</p>
+          <Button onclick={chooseFiles} title={`Choose EPUB files (${SHORTCUTS.open})`}>Choose Files…</Button>
         </div>
       {:else}
         <ul class="file-list">
@@ -353,7 +354,7 @@
                 {#if job.status === 'done'}
                   <Button onclick={() => revealOutput(job)}>Show</Button>
                 {/if}
-                <Button variant="icon" onclick={() => void removeJob(job.id)} title="Remove from list (Delete/Backspace)">
+                <Button variant="icon" onclick={() => void removeJob(job.id)} title={`Remove from list (${SHORTCUTS.remove})`}>
                   <TrashIcon size={16} alt="Remove" />
                 </Button>
               </span>
@@ -361,7 +362,7 @@
           {/each}
         </ul>
         <div class="list-actions">
-          <Button onclick={chooseFiles} title="Add EPUB files (Ctrl/Cmd+O)">Add Files…</Button>
+          <Button onclick={chooseFiles} title={`Add EPUB files (${SHORTCUTS.open})`}>Add Files…</Button>
           <Button onclick={clearFinished} disabled={jobs.every((job) => job.status === 'working')}>
             Clear Finished
           </Button>
@@ -370,7 +371,7 @@
     </main>
 
     <footer class="settings-bar">
-      <Button onclick={() => (settingsOpen = true)} title="Settings (Ctrl/Cmd+,)">Settings…</Button>
+      <Button onclick={() => (settingsOpen = true)} title={`Settings (${SHORTCUTS.settings})`}>Settings…</Button>
       {#if doneCount > 0 && totalSaved > 0}
         <span class="summary">Saved {formatBytes(totalSaved)} across {doneCount} {doneCount === 1 ? 'book' : 'books'}</span>
       {/if}
