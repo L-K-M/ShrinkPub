@@ -41,6 +41,170 @@ fn jpeg_bytes(img: &RgbImage, quality: u8) -> Vec<u8> {
     out
 }
 
+/// Build a baseline 4:2:0 JPEG with three separate component scans (one SOS
+/// per component), red above the split row and blue below. Used to check that
+/// three-scan files are decoded properly before recompression.
+fn three_scan_420_jpeg(width: u16, height: u16, split: u16) -> Vec<u8> {
+    fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+        out.extend_from_slice(&[0xFF, marker]);
+        out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    fn ycbcr([r, g, b]: [f64; 3]) -> (i32, i32, i32) {
+        let y = (0.299 * r + 0.587 * g + 0.114 * b).round() as i32;
+        let cb = (128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b).round() as i32;
+        let cr = (128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b).round() as i32;
+        (y, cb, cr)
+    }
+
+    struct Bits {
+        out: Vec<u8>,
+        acc: u32,
+        count: u8,
+    }
+    impl Bits {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                acc: 0,
+                count: 0,
+            }
+        }
+        fn write(&mut self, bits: u16, count: u8) {
+            self.acc = (self.acc << count) | u32::from(bits);
+            self.count += count;
+            while self.count >= 8 {
+                self.count -= 8;
+                let byte = ((self.acc >> self.count) & 0xFF) as u8;
+                self.out.push(byte);
+                if byte == 0xFF {
+                    self.out.push(0);
+                }
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.count > 0 {
+                let pad = 8 - self.count;
+                self.write((1u16 << pad) - 1, pad);
+            }
+            self.out
+        }
+    }
+
+    fn write_dc_block(bits: &mut Bits, dc: i32, previous: &mut i32) {
+        let diff = dc - *previous;
+        *previous = dc;
+        let category = if diff == 0 {
+            0
+        } else {
+            (32 - diff.unsigned_abs().leading_zeros()) as u8
+        };
+        // Custom DC table: 12 symbols of length 4, symbol k has code k.
+        bits.write(u16::from(category), 4);
+        if category > 0 {
+            let bits_value = if diff > 0 {
+                diff as u16
+            } else {
+                (diff + (1 << category) - 1) as u16
+            };
+            bits.write(bits_value, category);
+        }
+        // Custom AC table: EOB symbol 0 has code 0 of length 1.
+        bits.write(0, 1);
+    }
+
+    let red = ycbcr([255.0, 0.0, 0.0]);
+    let blue = ycbcr([0.0, 0.0, 255.0]);
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0xFF, 0xD8]);
+
+    // Padding comments make sure a recompressed picture is smaller.
+    for _ in 0..3 {
+        let padding = vec![b'x'; 20_000];
+        segment(&mut out, 0xFE, &padding);
+    }
+
+    // Quantisation table 0: all ones.
+    let mut dqt = vec![0u8];
+    dqt.extend_from_slice(&[1u8; 64]);
+    segment(&mut out, 0xDB, &dqt);
+
+    // SOF0 with Y sampling 2x2 and chroma 1x1 (4:2:0).
+    let mut sof = Vec::new();
+    sof.push(8);
+    sof.extend_from_slice(&height.to_be_bytes());
+    sof.extend_from_slice(&width.to_be_bytes());
+    sof.push(3);
+    sof.extend_from_slice(&[1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    segment(&mut out, 0xC0, &sof);
+
+    // DHT DC table 0: symbols 0..=11, each four bits.
+    let mut dc = vec![0u8];
+    let mut counts = [0u8; 16];
+    counts[3] = 12;
+    dc.extend_from_slice(&counts);
+    dc.extend_from_slice(&(0u8..=11).collect::<Vec<_>>());
+    segment(&mut out, 0xC4, &dc);
+
+    // DHT AC table 0: only EOB symbol 0, one bit.
+    let mut ac = vec![0x10u8];
+    let mut counts = [0u8; 16];
+    counts[0] = 1;
+    ac.extend_from_slice(&counts);
+    ac.push(0);
+    segment(&mut out, 0xC4, &ac);
+
+    let scan = |out: &mut Vec<u8>, component: u8, cols: u16, rows: u16, values: [i32; 2]| {
+        let header = [1u8, component, 0x00, 0, 63, 0];
+        segment(out, 0xDA, &header);
+        let mut bits = Bits::new();
+        let mut previous = 0i32;
+        let split_rows = if component == 1 {
+            split / 8
+        } else {
+            split / 16
+        };
+        for row in 0..rows {
+            let value = if row < split_rows {
+                values[0]
+            } else {
+                values[1]
+            };
+            let dc = (value - 128) * 8;
+            for _ in 0..cols {
+                write_dc_block(&mut bits, dc, &mut previous);
+            }
+        }
+        out.extend_from_slice(&bits.finish());
+    };
+
+    // Three scans: Y, Cb, Cr. Block counts follow the sampling factors.
+    scan(
+        &mut out,
+        1,
+        width.div_ceil(8),
+        height.div_ceil(8),
+        [red.0, blue.0],
+    );
+    scan(
+        &mut out,
+        2,
+        width.div_ceil(16),
+        height.div_ceil(16),
+        [red.1, blue.1],
+    );
+    scan(
+        &mut out,
+        3,
+        width.div_ceil(16),
+        height.div_ceil(16),
+        [red.2, blue.2],
+    );
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
 /// Flat-color "chart" artwork — the typical PNG payload inside an EPUB, and
 /// happily quantizable (~100 distinct colors).
 fn chart_png_bytes(width: u32, height: u32) -> Vec<u8> {
@@ -155,6 +319,46 @@ fn dir_entries(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn three_scan_jpeg_survives_decoding_and_recompression() {
+    let dir = tempfile::tempdir().unwrap();
+    let jpeg = three_scan_420_jpeg(256, 500, 256);
+    let input = dir.path().join("ThreeScans.epub");
+    write_fixture(
+        &input,
+        &[
+            FixtureEntry {
+                name: "mimetype",
+                data: b"application/epub+zip".to_vec(),
+                method: CompressionMethod::Stored,
+            },
+            FixtureEntry {
+                name: "OEBPS/p1.jpg",
+                data: jpeg,
+                method: CompressionMethod::Stored,
+            },
+        ],
+    );
+
+    let report = shrink_epub(&input, Quality::Low, |_| {}).unwrap();
+
+    assert_eq!(report.images_recompressed, 1);
+    assert_eq!(report.images_kept, 0);
+    let output = entry_bytes(&report.output_path, "OEBPS/p1.jpg");
+    let decoded = image::load_from_memory(&output).unwrap().to_rgb8();
+    assert_eq!(decoded.dimensions(), (256, 500));
+    let top = decoded.get_pixel(128, 64);
+    let bottom = decoded.get_pixel(128, 436);
+    assert!(
+        top[0] > 150 && top[2] < 100,
+        "top should be red, got {top:?}"
+    );
+    assert!(
+        bottom[2] > 150 && bottom[0] < 100,
+        "bottom should be blue, got {bottom:?}"
+    );
 }
 
 #[test]
