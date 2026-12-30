@@ -43,6 +43,8 @@ crates/shrinkpub-core/   Pure-Rust engine (no Tauri types): EPUB in → EPUB out
 crates/shrinkpub-cli/    `shrinkpub` binary over the same engine
 src-tauri/               Tauri 2 shell: thin commands, progress events, updates
 src/                     SvelteKit (Svelte 5, static adapter, ssr=false) frontend
+scripts/                 release stub, Flatpak build and start, rpm check, AppImage repack
+flatpak/                 Flatpak manifest and AppStream metadata (built from the .deb)
 ```
 
 Pipeline inside the engine (`crates/shrinkpub-core/src/lib.rs`):
