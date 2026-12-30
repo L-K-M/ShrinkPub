@@ -23,7 +23,7 @@ mod fit;
 mod image_codec;
 mod quality;
 
-pub use fit::{shrink_epub_to_fit, FitShrinkOutcome};
+pub use fit::{shrink_epub_to_fit, FitPhase, FitProgress, FitShrinkOutcome};
 pub use quality::Quality;
 
 use std::fs::{self, File};

@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use shrinkpub_core::{shrink_epub, shrink_epub_to_fit, FitShrinkOutcome, Quality, ShrinkReport};
+use shrinkpub_core::{
+    shrink_epub, shrink_epub_to_fit, FitPhase, FitShrinkOutcome, Quality, ShrinkReport,
+};
 
 #[derive(Parser)]
 #[command(
@@ -87,18 +89,26 @@ fn main() -> ExitCode {
 
     let mut failures = 0;
     for file in &args.files {
-        let progress = |progress: shrinkpub_core::Progress<'_>| {
-            if args.verbose {
-                eprintln!(
-                    "  [{}/{}] {}",
-                    progress.index + 1,
-                    progress.total,
-                    progress.entry_name
-                );
-            }
-        };
         let result: Result<(ShrinkReport, Option<Quality>), String> =
             if let Some(limit) = args.max_size {
+                let progress = |fit: shrinkpub_core::FitProgress<'_>| {
+                    if args.verbose {
+                        let action = match fit.phase {
+                            FitPhase::Measuring => "Trying",
+                            FitPhase::Writing => "Writing",
+                        };
+                        eprintln!(
+                            "  [{}/{}] {} {}, pass {}/{}: {}",
+                            fit.entry.index + 1,
+                            fit.entry.total,
+                            action,
+                            fit.quality.label(),
+                            fit.quality_index + 1,
+                            fit.quality_count,
+                            fit.entry.entry_name
+                        );
+                    }
+                };
                 match shrink_epub_to_fit(file, limit, progress) {
                     Ok(FitShrinkOutcome::Fit { report, quality }) => Ok((report, Some(quality))),
                     Ok(FitShrinkOutcome::TooLarge {
@@ -114,6 +124,16 @@ fn main() -> ExitCode {
                     Err(error) => Err(error.to_string()),
                 }
             } else {
+                let progress = |progress: shrinkpub_core::Progress<'_>| {
+                    if args.verbose {
+                        eprintln!(
+                            "  [{}/{}] {}",
+                            progress.index + 1,
+                            progress.total,
+                            progress.entry_name
+                        );
+                    }
+                };
                 shrink_epub(file, args.quality.unwrap_or(Quality::Medium), progress)
                     .map(|report| (report, None))
                     .map_err(|error| error.to_string())

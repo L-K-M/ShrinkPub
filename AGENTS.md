@@ -58,10 +58,12 @@ write error the partial file is deleted instead.
 ## Core API (`shrinkpub-core`)
 
 - `shrink_epub(input: &Path, quality: Quality, progress: impl FnMut(Progress)) -> Result<ShrinkReport, ShrinkError>`
-- `shrink_epub_to_fit(input: &Path, target_bytes: u64, progress: impl FnMut(Progress)) -> Result<FitShrinkOutcome, ShrinkError>`
+- `shrink_epub_to_fit(input: &Path, target_bytes: u64, progress: impl FnMut(FitProgress)) -> Result<FitShrinkOutcome, ShrinkError>`
   — measures tiers from best to worst in a counting writer, writes only the
   first fitting tier, and reports the smallest measured size without writing
-  when none fits (`fit.rs`).
+  when none fits (`fit.rs`). `FitProgress` separates measurement passes from
+  the final write and carries the quality index, because one fit can take
+  several passes.
 - `Quality` — 7 tiers (`veryhigh` … `atrocious`), each mapping to a JPEG
   quality, an imagequant (min, max) range, and an optional max width
   (`quality.rs`). `Quality::from_id`/`id()` are the stable IPC names.

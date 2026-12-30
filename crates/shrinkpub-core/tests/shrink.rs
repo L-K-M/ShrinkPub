@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use shrinkpub_core::{
-    has_epub_extension, shrink_epub, shrink_epub_to_fit, FitShrinkOutcome, Progress, Quality,
-    ShrinkError,
+    has_epub_extension, shrink_epub, shrink_epub_to_fit, FitPhase, FitShrinkOutcome, Progress,
+    Quality, ShrinkError,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -245,6 +245,51 @@ fn target_size_uses_the_best_fitting_tier_and_leaves_only_the_final_output() {
         expected,
         "measurement passes must not leave trial EPUBs or .part files"
     );
+}
+
+#[test]
+fn target_size_progress_separates_measurement_from_the_final_write() {
+    let measure_dir = tempfile::tempdir().unwrap();
+    let measure_input = standard_fixture(measure_dir.path(), "Measure.epub");
+    let high = shrink_epub(&measure_input, Quality::High, |_| {}).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = standard_fixture(dir.path(), "Fixture.epub");
+    let mut events = Vec::new();
+
+    let outcome = shrink_epub_to_fit(&input, high.output_bytes, |progress| {
+        events.push((
+            progress.phase,
+            progress.quality,
+            progress.quality_index,
+            progress.quality_count,
+        ));
+    })
+    .unwrap();
+
+    assert!(matches!(outcome, FitShrinkOutcome::Fit { .. }));
+    let first_write = events
+        .iter()
+        .position(|(phase, _, _, _)| *phase == FitPhase::Writing)
+        .expect("the fitting output must report its final write");
+    assert!(
+        first_write > 0,
+        "measurement must be visible before writing"
+    );
+    assert!(
+        events[..first_write]
+            .iter()
+            .all(|(phase, _, _, _)| *phase == FitPhase::Measuring),
+        "measurement passes must not resume after the final write begins"
+    );
+    assert!(events[..first_write]
+        .iter()
+        .any(|(_, quality, _, _)| *quality == Quality::VeryHigh));
+    assert!(events[..first_write]
+        .iter()
+        .any(|(_, quality, _, _)| *quality == Quality::High));
+    assert!(events.iter().all(|(_, _, _, count)| *count == 7));
+    assert_eq!(events[first_write].1, Quality::High);
 }
 
 #[test]
