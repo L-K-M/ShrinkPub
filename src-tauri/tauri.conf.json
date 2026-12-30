@@ -36,6 +36,7 @@
         "name": "EPUB",
         "description": "EPUB book",
         "role": "Viewer",
+        "rank": "Alternate",
         "mimeType": "application/epub+zip"
       }
     ],

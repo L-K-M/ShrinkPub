@@ -72,6 +72,7 @@ pub fn take_opened_paths(pending: tauri::State<'_, PendingOpen>) -> Vec<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -126,6 +127,25 @@ mod tests {
                 upper.to_string_lossy().into_owned(),
                 unpacked.to_string_lossy().into_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn file_association_is_alternate_on_macos_and_absent_on_windows() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (macos, _) =
+            tauri::utils::config::parse::read_from(tauri::utils::platform::Target::MacOS, root)
+                .unwrap();
+        assert_eq!(macos["bundle"]["fileAssociations"][0]["rank"], "Alternate");
+        assert_eq!(macos["bundle"]["fileAssociations"][0]["ext"][0], "epub");
+
+        let (windows, _) =
+            tauri::utils::config::parse::read_from(tauri::utils::platform::Target::Windows, root)
+                .unwrap();
+        assert_eq!(
+            windows["bundle"]["fileAssociations"],
+            serde_json::json!([]),
+            "the Windows installer must not claim .epub as the default handler"
         );
     }
 

@@ -82,7 +82,9 @@ Commands (all `Result<T, String>` at the boundary, registered in `lib.rs`):
 - `get_system_colors() -> SystemColors` — macOS accent colors for theming.
 - `take_opened_paths() -> Vec<String>` — drains EPUB paths passed on the
   command line or delivered by macOS `RunEvent::Opened` (file association in
-  `tauri.conf.json`); `shrinkpub://open-paths` tells the window to drain them.
+  `tauri.conf.json` with `rank: Alternate`; `tauri.windows.conf.json` clears
+  it so Windows never claims the default reader); `shrinkpub://open-paths`
+  tells the window to drain them.
 - `updates::check_self_update` / `updates::open_release_url` — the family's
   drop-in GitHub release notice (see below).
 
