@@ -121,18 +121,21 @@ fn normalize(version: &str) -> String {
 }
 
 /// Numeric, component-wise "is `latest` a higher version than `current`?" — so `1.10`
-/// beats `1.9`, `1.2` equals `1.2.0`, and any `-pre`/`+build` suffix is ignored.
+/// beats `1.9` and `1.2` equals `1.2.0`. A `+build` suffix is ignored. A pre-release
+/// suffix (`-rc.1`) only matters when both numbers are the same: the release is then
+/// newer than its pre-release, so somebody who installed `2.1.0-rc.1` is told about
+/// `2.1.0`.
 fn is_newer(latest: &str, current: &str) -> bool {
-    fn parts(v: &str) -> Vec<u64> {
-        normalize(v)
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("")
+    fn parts(number: &str) -> Vec<u64> {
+        number
             .split('.')
             .map(|p| p.parse::<u64>().unwrap_or(0))
             .collect()
     }
-    let (a, b) = (parts(latest), parts(current));
+
+    let (latest_number, latest_pre_release) = split_version(latest);
+    let (current_number, current_pre_release) = split_version(current);
+    let (a, b) = (parts(latest_number), parts(current_number));
     for i in 0..a.len().max(b.len()) {
         let (l, r) = (
             a.get(i).copied().unwrap_or(0),
@@ -142,7 +145,21 @@ fn is_newer(latest: &str, current: &str) -> bool {
             return l > r;
         }
     }
-    false
+
+    latest_pre_release.is_none() && current_pre_release.is_some()
+}
+
+/// Splits a version into its number and its pre-release part, if it has one.
+/// Build metadata after a `+` is dropped.
+fn split_version(version: &str) -> (&str, Option<&str>) {
+    let version = version.trim_start_matches(['v', 'V']);
+    match version.find(['-', '+']) {
+        Some(at) => {
+            let pre_release = version.as_bytes()[at] == b'-';
+            (&version[..at], pre_release.then_some(&version[at + 1..]))
+        }
+        None => (version, None),
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +197,16 @@ mod tests {
             received.recv_timeout(Duration::from_secs(5)).is_ok(),
             "the check is still waiting five seconds after it began"
         );
+    }
+
+    #[test]
+    fn the_release_after_a_pre_release_is_newer() {
+        assert!(is_newer("v2.1.0", "2.1.0-rc.1"));
+        assert!(is_newer("v2.1.0", "2.1.0-beta.2+build.5"));
+        // A pre-release is not newer than the release of the same number, and
+        // one pre-release does not count as newer than another.
+        assert!(!is_newer("v2.1.0-rc.2", "2.1.0-rc.1"));
+        assert!(!is_newer("v2.1.0-rc.1", "2.1.0"));
     }
 
     #[test]
