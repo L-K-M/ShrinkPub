@@ -3,7 +3,7 @@ name = "shrinkpub-tauri"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "ShrinkPub desktop frontend"
+description = "Make EPUB books smaller"
 
 [lib]
 name = "shrinkpub_tauri_lib"
