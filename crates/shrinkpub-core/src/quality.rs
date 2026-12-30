@@ -14,6 +14,10 @@ pub enum Quality {
     Atrocious,
 }
 
+/// Below this mean SSIM even a 256-colour palette is considered too degraded
+/// and the original PNG bytes are kept.
+pub(crate) const PNG_MIN_SSIM: f32 = 0.90;
+
 impl Quality {
     pub const ALL: [Quality; 7] = [
         Quality::VeryHigh,
@@ -82,19 +86,19 @@ impl Quality {
         }
     }
 
-    /// Largest mean composite RGB difference (0-255 scale) accepted for a
-    /// palette PNG at this tier. If quantizing exceeds it, the encoder retries
-    /// with more colours and finally keeps the original if the picture still
-    /// looks worse than the limit.
-    pub(crate) fn png_error_limit(self) -> f32 {
+    /// Mean 8x8-window brightness SSIM a palette PNG should reach at this
+    /// tier. If the first palette falls short, the encoder retries with more
+    /// colours; if even 256 colours stay below `PNG_MIN_SSIM`, the original is
+    /// kept instead of shipping a visibly worse picture.
+    pub(crate) fn png_ssim_target(self) -> f32 {
         match self {
-            Quality::VeryHigh => 2.0,
-            Quality::High => 2.5,
-            Quality::Medium => 3.0,
-            Quality::Low => 4.5,
-            Quality::VeryLow => 6.5,
-            Quality::Terrible => 8.0,
-            Quality::Atrocious => 12.0,
+            Quality::VeryHigh => 0.985,
+            Quality::High => 0.975,
+            Quality::Medium => 0.96,
+            Quality::Low => 0.94,
+            Quality::VeryLow => 0.925,
+            Quality::Terrible => 0.91,
+            Quality::Atrocious => 0.90,
         }
     }
 
@@ -134,7 +138,7 @@ mod tests {
             assert!(pair[0].png_quality().1 > pair[1].png_quality().1);
             let cap = |q: Quality| q.max_width().unwrap_or(u32::MAX);
             assert!(cap(pair[0]) >= cap(pair[1]));
-            assert!(pair[0].png_error_limit() <= pair[1].png_error_limit());
+            assert!(pair[0].png_ssim_target() >= pair[1].png_ssim_target());
         }
     }
 }

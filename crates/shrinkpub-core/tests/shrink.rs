@@ -268,7 +268,7 @@ fn images_that_would_grow_are_kept_byte_identical() {
 }
 
 #[test]
-fn unquantizable_pngs_are_kept_at_high_tiers() {
+fn hard_pngs_get_the_full_palette_when_still_decent_at_high_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let noise = noise_png_bytes(300, 300);
     let input = dir.path().join("Photo.epub");
@@ -290,11 +290,27 @@ fn unquantizable_pngs_are_kept_at_high_tiers() {
 
     let report = shrink_epub(&input, Quality::VeryHigh, |_| {}).unwrap();
 
-    // Quantizing noise can't reach Very High's quality floor, so the engine
-    // must keep the original bytes rather than butcher the image.
-    assert_eq!(report.images_recompressed, 0);
-    assert_eq!(report.images_kept, 1);
-    assert_eq!(entry_bytes(&report.output_path, "OEBPS/photo.png"), noise);
+    // Very High's first palette is too coarse for noise, so the search grows
+    // the palette until the structural SSIM target is met.
+    assert_eq!(report.images_recompressed, 1);
+    assert_eq!(report.images_kept, 0);
+    let output = entry_bytes(&report.output_path, "OEBPS/photo.png");
+    assert!(output.len() < noise.len());
+    let mut at = 8;
+    let mut palette_entries = 0;
+    while at + 12 <= output.len() {
+        let length = u32::from_be_bytes(output[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &output[at + 4..at + 8];
+        if kind == b"PLTE" {
+            palette_entries = length / 3;
+            break;
+        }
+        at += 12 + length;
+    }
+    assert!(
+        palette_entries >= 128,
+        "palette had {palette_entries} entries"
+    );
 }
 
 #[test]
