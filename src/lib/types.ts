@@ -24,7 +24,7 @@ export interface ShrinkProgress {
 }
 
 export interface ShrinkOutcome {
-  output_path: string;
+  output_path: string | null;
   input_bytes: number;
   output_bytes: number;
   images_recompressed: number;

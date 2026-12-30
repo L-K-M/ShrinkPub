@@ -79,7 +79,9 @@ pub async fn shrink_epub_file(
         .map_err(|error| error.to_string())?;
 
         Ok(ShrinkOutcome {
-            output_path: report.output_path.to_string_lossy().into_owned(),
+            output_path: report
+                .output_path
+                .map(|path| path.to_string_lossy().into_owned()),
             input_bytes: report.input_bytes,
             output_bytes: report.output_bytes,
             images_recompressed: report.images_recompressed,
