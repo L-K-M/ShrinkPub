@@ -38,9 +38,18 @@ block="$(sed -n 's/^Block size \([0-9]*\).*/\1/p' <<<"$params")"
 [ -n "$compression" ] && [ -n "$block" ] || die "cannot read the file system of $appimage"
 
 unsquashfs -n -no-xattrs -o "$offset" -d "$work/root" "$appimage" >/dev/null
+removed="$work/removed"
+: > "$removed"
 for library in "${SYSTEM_LIBRARIES[@]}"; do
-  find "$work/root" -name "$library" -delete -printf 'removed %P\n'
+  find "$work/root" -name "$library" -delete -printf 'removed %P\n' >> "$removed"
 done
+cat "$removed"
+# Repacking changes the whole file. When the AppImage has none of the
+# libraries, keep the one the build made.
+if ! grep -q . "$removed"; then
+  echo "none of the system libraries is in ${appimage##*/}; left as it is"
+  exit 0
+fi
 mksquashfs "$work/root" "$work/files" -root-owned -noappend -no-xattrs -no-progress \
   -comp "$compression" -b "$block" >/dev/null
 

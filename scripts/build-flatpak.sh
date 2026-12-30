@@ -41,6 +41,7 @@ command -v dpkg-deb >/dev/null 2>&1 ||
 if [[ -z "$DEB" ]]; then
   npm run tauri -- build --bundles deb
   DEB="$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | head -n1 | cut -f2- || true)"
+  [ -n "$DEB" ] || die "the build left no .deb under target/release/bundle/deb"
 fi
 [ -f "$DEB" ] || die ".deb not found: $DEB"
 
