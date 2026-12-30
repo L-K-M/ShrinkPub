@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Button, CloseIcon } from '@lkmc/system7-ui';
+  import { Button } from '@lkmc/system7-ui';
   import { checkForUpdate, skipVersion, openReleasePage, type UpdateInfo } from '#lib/updateChecker.ts';
 
-  // The update to surface, or null when up to date / dismissed.
+  // The update to surface, or null when up to date / skipped.
   let update = $state<UpdateInfo | null>(null);
 
   onMount(async () => {
@@ -18,65 +18,51 @@
     if (update) skipVersion(update.version);
     update = null;
   }
-
-  function dismiss() {
-    update = null;
-  }
 </script>
 
 {#if update}
   <div class="update-notice" role="status" aria-live="polite">
-    <button class="dismiss" type="button" onclick={dismiss} aria-label="Dismiss this reminder">
-      <CloseIcon size={14} />
-    </button>
-    <p class="message">A new version (<strong>{update.version}</strong>) is available.</p>
+    <p class="message">ShrinkPub <strong>{update.version}</strong> is available.</p>
     <div class="actions">
-      <Button onclick={skip}>Skip This Version</Button>
+      <Button onclick={skip}>Skip Version</Button>
       <Button variant="primary" onclick={view}>View on GitHub</Button>
     </div>
   </div>
 {/if}
 
 <style>
-  /* Matches @lkmc/system7-ui's Notification chrome: paper fill, ink border, hard
-     drop shadow, and its design tokens — so it reads as a System 7 alert. */
+  /* One line of its own in the footer: it takes the whole first row, so the
+     controls after it move below it and nothing is covered. With a version
+     number of the usual length the line fits into the smallest window (540 px);
+     with a longer one the buttons drop to a second row instead of shrinking. */
   .update-notice {
-    position: fixed;
-    right: 20px;
-    bottom: 20px;
-    z-index: var(--system7-z-notification, 1000);
-    width: 300px;
-    max-width: calc(100vw - 40px);
-    padding: 14px 16px 12px;
-    background: var(--system7-color-paper, #fff);
+    flex: 0 0 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    font-family: 'Geneva', 'Verdana', 'Helvetica', sans-serif;
     color: var(--system7-color-ink, #000);
-    border: 2px solid var(--system7-color-ink, #000);
-    border-radius: 10px;
-    box-shadow: 2px 2px 0 var(--system7-shadow-color, #000);
   }
 
+  /* Sized here and not on the line: the library's font rule sets every element
+     inside the themed root to 24 px. */
   .message {
-    margin: 0 0 12px;
-    padding-right: 16px; /* clears the close button */
-    font-size: 13px;
-    line-height: 1.4;
+    flex: 0 0 auto;
+    margin: 0;
+    font-size: 18px;
+    white-space: nowrap;
   }
 
   .actions {
+    flex: none;
     display: flex;
     align-items: center;
-    justify-content: flex-end;
     gap: 10px;
+    margin-left: auto;
   }
 
-  .dismiss {
-    position: absolute;
-    top: 6px;
-    right: 8px;
-    padding: 0;
-    background: none;
-    border: none;
-    line-height: 0;
-    cursor: default;
+  .actions :global(.sys7-btn) {
+    white-space: nowrap;
   }
 </style>

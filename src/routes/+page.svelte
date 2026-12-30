@@ -20,6 +20,7 @@
   import { WindowManager } from '#lib/windowManager.ts';
   import { notifications } from '#lib/util/notifications.ts';
   import { formatBytes, formatSaving } from '#lib/util/format.ts';
+  import UpdateNotice from '#lib/components/UpdateNotice.svelte';
 
   const QUALITY_OPTIONS: { value: QualityTier; label: string }[] = [
     { value: 'veryhigh', label: 'Very High' },
@@ -318,6 +319,7 @@
     </main>
 
     <footer class="settings-bar">
+      <UpdateNotice />
       <Button onclick={() => (settingsOpen = true)}>Settings…</Button>
       {#if doneCount > 0 && totalSaved > 0}
         <span class="summary">Saved {formatBytes(totalSaved)} across {doneCount} {doneCount === 1 ? 'book' : 'books'}</span>
@@ -469,6 +471,8 @@
 
   .settings-bar {
     flex: none;
+    flex-wrap: wrap;
+    row-gap: 4px;
     display: flex;
     align-items: center;
     gap: 10px;
